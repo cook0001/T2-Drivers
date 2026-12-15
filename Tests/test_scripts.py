@@ -1,8 +1,9 @@
-"""Unit tests for scripts/verify_efi.py and .github/scripts/check_bridgepatcher.py."""
+"""Unit tests for scripts/verify_efi.py, .github/scripts/check_bridgepatcher.py and check_shutdown_panic.py."""
 
 from __future__ import annotations
 
 import importlib.util
+import json
 import plistlib
 import shutil
 import struct
@@ -23,6 +24,7 @@ def load_module(name: str, path: Path):
 
 verify_efi = load_module("verify_efi", REPO_ROOT / "scripts" / "verify_efi.py")
 check_bp = load_module("check_bridgepatcher", REPO_ROOT / ".github" / "scripts" / "check_bridgepatcher.py")
+check_sd = load_module("check_shutdown_panic", REPO_ROOT / ".github" / "scripts" / "check_shutdown_panic.py")
 
 
 def build_synthetic_pe(
@@ -181,6 +183,55 @@ class TestCheckBridgePatcher(unittest.TestCase):
             rules = {p["rule"] for p in problems}
             self.assertIn("t2-runtime-gate", rules)
             self.assertIn("readme-flag-unknown", rules)
+
+
+class TestCheckShutdownPanic(unittest.TestCase):
+    def _tree(self, td: Path, edit=None) -> Path:
+        root = td / "repo"
+        shutil.copytree(REPO_ROOT / "Drivers", root / "Drivers")
+        if edit:
+            c_path = root / "Drivers" / "T2ShutdownFix" / "T2ShutdownFix.c"
+            c_path.write_text(edit(c_path.read_text(encoding="utf-8")), encoding="utf-8")
+        return root
+
+    def test_current_tree_has_no_guard_findings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rules = {p["rule"] for p in check_sd.run_checks(self._tree(Path(td)))}
+            self.assertFalse(rules & {"runtime-boot-services", "missing-vam-convert", "step-not-run"})
+
+    def test_detects_runtime_boot_services(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = self._tree(Path(td), lambda s: s.replace("&& !mBootServicesExited\n", "\n", 1))
+            rules = {p["rule"] for p in check_sd.run_checks(root)}
+            self.assertIn("runtime-boot-services", rules)
+
+    def test_detects_missing_vam_convert(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = self._tree(Path(td), lambda s: s.replace("gRT->ConvertPointer (0, (VOID **)&mOrigResetSystem);", ""))
+            rules = {p["rule"] for p in check_sd.run_checks(root)}
+            self.assertIn("missing-vam-convert", rules)
+
+    def test_detects_dropped_step(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = self._tree(Path(td), lambda s: s.replace("(mConfig.StepMask & T2_STEP_WLF) != 0", "FALSE"))
+            subjects = {p["subject"] for p in check_sd.run_checks(root) if p["rule"] == "step-not-run"}
+            self.assertEqual(subjects, {"T2_STEP_WLF"})
+
+    def test_restart_covered_clears_finding(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = self._tree(Path(td), lambda s: s.replace(
+                "if (ResetType == EfiResetShutdown\n",
+                "if ((ResetType == EfiResetShutdown || ResetType == EfiResetCold || ResetType == EfiResetWarm)\n", 1))
+            rules = {p["rule"] for p in check_sd.run_checks(root)}
+            self.assertNotIn("restart-not-covered", rules)
+
+    def test_baseline_findings_do_not_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = self._tree(Path(td))
+            out = Path(td) / "r.json"
+            rc = check_sd.main(["--root", str(root), "--baseline", str(root), "--json", str(out)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["new"], [])
 
 
 if __name__ == "__main__":

@@ -70,6 +70,7 @@ GitHub Actions workflows:
 - `release.yml`: Validates `v*` release tags against `Makefile` `VERSION`, runs all tests/analyzer/builds, generates SLSA build provenance attestations, and publishes release archives.
 - `analyze.yml` & `codeql.yml`: Clang Static Analyzer and CodeQL C/C++ analysis.
 - `bridgepatcher-check.yml`: Weekly and per-PR static compatibility check against `bridgepatcher/BridgePatcher`'s `config.plist` template and EFI builder.
+- `shutdown-panic-check.yml`: Static check of `T2ShutdownFix` for paths on which a forced power-off can still end in the `sks request timeout` panic, plus guards against the hook touching boot services at runtime. Keeps one tracking issue on `main`.
 - `upstream-check.yml`: Weekly build check against the latest stable `tianocore/edk2` release.
 - `workflow-lint.yml`: `actionlint`, `zizmor`, and issue-template YAML validation.
 - `needs-logs-reply.yml`: Posts PatchCraft Diagnostics private encrypted upload instructions when an issue or PR is labeled `needs-logs`.

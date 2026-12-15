@@ -1,0 +1,182 @@
+name: Forced Power-Off Panic Check
+
+# Checks T2ShutdownFix statically for paths on which a forced power-off can
+# still end in "AppleKeyStore: sks request timeout" on the next boot, and for
+# regressions that would make the hook itself crash a shutdown.
+# See .github/scripts/check_shutdown_panic.py for the rules.
+#
+# Pull requests:
+#   Read-only. The check script comes from the base branch so a PR cannot alter
+#   what is checked (the PR that adds the script uses its own copy). Findings
+#   that already exist on the base branch are listed but don't fail the PR.
+#
+# Outside pull requests (push to main, weekly Monday schedule, manual):
+#   Maintains one tracking issue ("Forced power-off can still cause a kernel
+#   panic"), opened when findings appear, updated on every run, and closed
+#   automatically once everything passes.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    paths:
+      - "Drivers/**"
+      - "Include/**"
+      - ".github/scripts/check_shutdown_panic.py"
+      - ".github/workflows/shutdown-panic-check.yml"
+  schedule:
+    - cron: "53 6 * * 1" # Mondays 06:53 UTC
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: shutdown-panic-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check forced power-off panic paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      rc: ${{ steps.check.outputs.rc }}
+    steps:
+      - name: Checkout trusted tree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: trusted
+          persist-credentials: false
+
+      - name: Checkout pull request
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: pr
+          persist-credentials: false
+
+      - name: Run check
+        id: check
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set +e
+          out="$RUNNER_TEMP/shutdown-panic-check"
+          mkdir -p "$out"
+          script="trusted/.github/scripts/check_shutdown_panic.py"
+          if [ ! -f "$script" ]; then
+            echo "::notice::$script doesn't exist on the base branch yet - using the pull request's copy"
+            script="pr/.github/scripts/check_shutdown_panic.py"
+          fi
+          if [ "$EVENT" = "pull_request" ]; then
+            python3 -I "$script" --root pr --baseline trusted --json "$out/result.json" --summary "$out/summary.md"
+          else
+            python3 -I "$script" --root trusted --json "$out/result.json" --summary "$out/summary.md"
+          fi
+          rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          [ -f "$out/summary.md" ] && cat "$out/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: shutdown-panic-check
+          path: ${{ runner.temp }}/shutdown-panic-check/
+          retention-days: 1
+          if-no-files-found: ignore
+
+      - name: Fail on findings
+        if: steps.check.outputs.rc != '0'
+        env:
+          CHECK_RC: ${{ steps.check.outputs.rc }}
+        run: |
+          if [ "$CHECK_RC" = "2" ]; then
+            echo "::error::The forced power-off panic check could not run - see the log above"
+          else
+            echo "::error::A forced power-off can still lead to a kernel panic - see the summary"
+          fi
+          exit 1
+
+  report:
+    name: Update tracking issue
+    needs: check
+    if: >-
+      always() && needs.check.result != 'skipped' && needs.check.result != 'cancelled' &&
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      issues: write
+    steps:
+      - name: Download result
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name shutdown-panic-check --dir "$RUNNER_TEMP/result" || echo "::warning::No result to download"
+
+      - name: Update tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECK_RESULT: ${{ needs.check.result }}
+        shell: python3 -I {0}
+        run: |
+          import json, os, subprocess
+          from pathlib import Path
+
+          MARKER = "<!-- t2-drivers-shutdown-panic-report -->"
+          TITLE = "Forced power-off can still cause a kernel panic"
+          repo, sha = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"]
+          run_url = f"{os.environ['GITHUB_SERVER_URL']}/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+
+          def gh(*args, data=None):
+              return subprocess.run(["gh", *args], input=data, text=True, capture_output=True, check=True).stdout
+
+          try:
+              result = json.loads((Path(os.environ["RUNNER_TEMP"]) / "result" / "result.json").read_text(encoding="utf-8"))
+          except (OSError, ValueError):
+              result = None
+          fatal = result["fatal"] if result else f"no result was produced (check job: {os.environ['CHECK_RESULT']})"
+          problems = result["new"] if result else []
+
+          def esc(s):
+              return str(s).replace("|", "\\|").replace("\n", " ").replace("@", "@\u200b")[:700]
+
+          issues = json.loads(gh("api", "--paginate", "--slurp",
+                                 f"repos/{repo}/issues?state=all&creator=github-actions%5Bbot%5D&per_page=100"))
+          ours = [i for page in issues for i in page if "pull_request" not in i and MARKER in (i.get("body") or "")]
+          existing = next((i for i in ours if i["state"] == "open"), ours[0] if ours else None)
+
+          if not fatal and not problems:
+              if existing and existing["state"] == "open":
+                  gh("issue", "comment", str(existing["number"]), "--repo", repo, "--body-file", "-",
+                     data=f"`main` (at {sha[:7]}): no forced power-off panic path found anymore ([run]({run_url})). Closing.")
+                  gh("issue", "close", str(existing["number"]), "--repo", repo, "--reason", "completed")
+              raise SystemExit(0)
+
+          body = (f"{MARKER}\nAutomatic report of the forced power-off panic check on `main` (at {sha[:7]}), "
+                  f"[run]({run_url}). Updated on every push to `main` and every Monday; closed automatically once "
+                  "everything passes.\n\nAfter a forced power-off the T2's SEP keystore stays wedged and the next "
+                  "macOS boot panics with `AppleKeyStore: sks request timeout` unless `T2ShutdownFix.efi` gets to "
+                  "run its cleanup first. These are the paths on which it doesn't.\n\n")
+          if fatal:
+              body += f"## Check could not run\n\n`{esc(fatal)}`\n\n"
+          if problems:
+              body += f"## {len(problems)} finding(s)\n\n| Rule | Where | Problem |\n|---|---|---|\n"
+              body += "\n".join(f"| `{esc(p['rule'])}` | `{esc(p['subject'])}` | {esc(p['message'])} |" for p in problems)
+              body += "\n"
+          body = body[:64000]
+
+          if existing:
+              gh("issue", "edit", str(existing["number"]), "--repo", repo, "--title", TITLE, "--body-file", "-", data=body)
+              if existing["state"] == "closed":
+                  gh("issue", "reopen", str(existing["number"]), "--repo", repo)
+          else:
+              gh("issue", "create", "--repo", repo, "--title", TITLE, "--body-file", "-", data=body)
