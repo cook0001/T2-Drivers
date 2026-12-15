@@ -1,9 +1,13 @@
 VERSION  := 0.1.0
 EDK2_TAG := edk2-stable202611
 
-CC ?= clang
+ifeq ($(origin CC),default)
+CC := clang
+endif
+
+SANITIZE_FLAGS ?= -fsanitize=address,undefined
 COMMON_FLAGS := -std=c11 -fshort-wchar -Wall -Wextra -Werror -Wshadow -Wwrite-strings -Wstrict-prototypes -DT2_HOST_TEST -IInclude -ITests
-CFLAGS ?= $(COMMON_FLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
+CFLAGS ?= $(COMMON_FLAGS) -O1 -g $(SANITIZE_FLAGS) -fno-omit-frame-pointer
 
 .PHONY: test test-scripts analyze clean
 

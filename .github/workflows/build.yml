@@ -63,15 +63,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential uuid-dev iasl nasm clang lld llvm python3 zip
 
-      - name: Cache EDK2 checkout and BaseTools
-        id: edk2-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: edk2
-          key: edk2-${{ runner.os }}-${{ steps.meta.outputs.edk2_tag }}
-
       - name: Checkout EDK2 and build BaseTools
-        if: steps.edk2-cache.outputs.cache-hit != 'true'
         env:
           EDK2_TAG: ${{ steps.meta.outputs.edk2_tag }}
         run: |
@@ -91,7 +83,10 @@ jobs:
           export WORKSPACE="$PWD"
           export PACKAGES_PATH="$PWD/edk2:$PWD"
           export EDK_TOOLS_PATH="$PWD/edk2/BaseTools"
+          export PYTHON_COMMAND=python3
+          set +u
           source edk2/edksetup.sh --reconfig
+          set -u
 
           mkdir -p dist/RELEASE dist/DEBUG
           shopt -s nullglob

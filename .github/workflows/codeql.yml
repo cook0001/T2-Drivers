@@ -39,7 +39,7 @@ jobs:
       - name: Build drivers and host tests for CodeQL extraction
         run: |
           set -euo pipefail
-          make clean && make test
+          make clean && make SANITIZE_FLAGS= test
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
