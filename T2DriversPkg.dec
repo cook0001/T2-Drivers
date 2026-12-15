@@ -1,0 +1,12 @@
+## @file
+#  EDK2 package declaration for Apple T2 UEFI drivers (T2-Drivers).
+##
+
+[Defines]
+  DEC_SPECIFICATION              = 0x0001001B
+  PACKAGE_NAME                   = T2DriversPkg
+  PACKAGE_GUID                   = 2F8C1A64-9E3B-4D72-8C15-A4E0B7D92F61
+  PACKAGE_VERSION                = 0.1
+
+[Includes]
+  Include

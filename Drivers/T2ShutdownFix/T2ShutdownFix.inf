@@ -1,0 +1,38 @@
+## @file
+#  T2-only UEFI pre-shutdown hook mirroring boot.efi's FileVault shutdown steps
+#  before gRT->ResetSystem(EfiResetShutdown).
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = T2ShutdownFix
+  FILE_GUID                      = 4C6F2E91-7D3A-4B8E-A152-9E4C1B8F30D7
+  MODULE_TYPE                    = DXE_RUNTIME_DRIVER
+  VERSION_STRING                 = 0.1.0
+  ENTRY_POINT                    = T2ShutdownFixEntryPoint
+
+[Sources]
+  T2ShutdownFix.h
+  T2ShutdownFix.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  T2DriversPkg/T2DriversPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiRuntimeServicesTableLib
+
+[Guids]
+  gEfiEventExitBootServicesGuid
+  gEfiEventVirtualAddressChangeGuid
+
+[Protocols]
+  gEfiLoadedImageProtocolGuid
+
+[Depex]
+  TRUE

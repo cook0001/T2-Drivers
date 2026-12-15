@@ -1,0 +1,7 @@
+build/
+Build/
+dist/
+edk2/
+Conf/
+.DS_Store
+*.dSYM/
