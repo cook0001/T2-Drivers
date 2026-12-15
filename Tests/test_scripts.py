@@ -31,6 +31,9 @@ def build_synthetic_pe(
     magic: int = 0x020B,
     section_align: int = 0x1000,
     subsystem: int = 12,
+    characteristics: int = 0x2022,
+    reloc_rva: int = 0x3000,
+    reloc_size: int = 0x10,
     sections: tuple[str, ...] = (".text", ".data", ".reloc"),
 ) -> bytes:
     buf = bytearray(0x400)
@@ -39,11 +42,13 @@ def build_synthetic_pe(
     struct.pack_into("<I", buf, 0x3C, pe_off)
     buf[pe_off : pe_off + 4] = b"PE\x00\x00"
     opt_size = 0xF0
-    struct.pack_into("<HHIIIHH", buf, pe_off + 4, machine, len(sections), 0, 0, 0, opt_size, 0x2022)
+    struct.pack_into("<HHIIIHH", buf, pe_off + 4, machine, len(sections), 0, 0, 0, opt_size, characteristics)
     opt_off = pe_off + 24
     struct.pack_into("<H", buf, opt_off, magic)
     struct.pack_into("<II", buf, opt_off + 32, section_align, 0x200)
     struct.pack_into("<H", buf, opt_off + 68, subsystem)
+    struct.pack_into("<I", buf, opt_off + 108, 16)
+    struct.pack_into("<II", buf, opt_off + 112 + 5 * 8, reloc_rva, reloc_size)
     sec_off = opt_off + opt_size
     for idx, name in enumerate(sections):
         off = sec_off + idx * 40
@@ -75,10 +80,31 @@ class TestVerifyEfi(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "SectionAlignment"):
                 verify_efi.parse_pe_info(efi)
 
-    def test_rejects_missing_reloc_section(self) -> None:
+    def test_accepts_zero_reloc_pic_runtime_driver(self) -> None:
         with tempfile.TemporaryDirectory() as td:
+            efi = Path(td) / "PurePic.efi"
+            efi.write_bytes(
+                build_synthetic_pe(
+                    section_align=0x1000,
+                    subsystem=12,
+                    characteristics=0x2022,
+                    reloc_rva=0,
+                    reloc_size=0,
+                    sections=(".text", ".data"),
+                )
+            )
+            info = verify_efi.parse_pe_info(efi)
+            self.assertEqual(info["reloc_size"], 0)
+
+    def test_rejects_stripped_relocs_and_missing_reloc_section(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            stripped = Path(td) / "Stripped.efi"
+            stripped.write_bytes(build_synthetic_pe(characteristics=0x2023))
+            with self.assertRaisesRegex(ValueError, "RELOCS_STRIPPED"):
+                verify_efi.parse_pe_info(stripped)
+
             efi = Path(td) / "NoReloc.efi"
-            efi.write_bytes(build_synthetic_pe(sections=(".text", ".data")))
+            efi.write_bytes(build_synthetic_pe(reloc_rva=0x3000, reloc_size=0x10, sections=(".text", ".data")))
             with self.assertRaisesRegex(ValueError, r"\.reloc"):
                 verify_efi.parse_pe_info(efi)
 

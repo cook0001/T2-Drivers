@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 IMAGE_FILE_MACHINE_AMD64 = 0x8664
+IMAGE_FILE_RELOCS_STRIPPED = 0x0001
 PE32_PLUS_MAGIC = 0x020B
 EFI_BOOT_SERVICE_DRIVER = 11
 EFI_RUNTIME_DRIVER = 12
@@ -25,12 +26,14 @@ def parse_pe_info(path: Path) -> dict[str, object]:
     if pe_off + 24 > len(data) or data[pe_off : pe_off + 4] != b"PE\x00\x00":
         raise ValueError(f"{path.name}: missing PE signature")
 
-    machine, num_sections, _, _, _, opt_size, _ = struct.unpack_from("<HHIIIHH", data, pe_off + 4)
+    machine, num_sections, _, _, _, opt_size, characteristics = struct.unpack_from("<HHIIIHH", data, pe_off + 4)
     if machine != IMAGE_FILE_MACHINE_AMD64:
         raise ValueError(f"{path.name}: expected AMD64 (0x8664), got 0x{machine:04x}")
+    if characteristics & IMAGE_FILE_RELOCS_STRIPPED:
+        raise ValueError(f"{path.name}: IMAGE_FILE_RELOCS_STRIPPED is set; UEFI images must remain relocatable")
 
     opt_off = pe_off + 24
-    if opt_off + opt_size > len(data) or opt_size < 112:
+    if opt_off + opt_size > len(data) or opt_size < 160:
         raise ValueError(f"{path.name}: truncated PE32+ optional header")
 
     magic = struct.unpack_from("<H", data, opt_off)[0]
@@ -42,19 +45,26 @@ def parse_pe_info(path: Path) -> dict[str, object]:
     if subsystem not in (EFI_BOOT_SERVICE_DRIVER, EFI_RUNTIME_DRIVER):
         raise ValueError(f"{path.name}: unexpected PE subsystem {subsystem} (expected 11 or 12)")
 
-    sections: list[tuple[str, int, int]] = []
+    num_rva_and_sizes = struct.unpack_from("<I", data, opt_off + 108)[0]
+    reloc_rva, reloc_size = (0, 0)
+    if num_rva_and_sizes > 5:
+        reloc_rva, reloc_size = struct.unpack_from("<II", data, opt_off + 112 + 5 * 8)
+
+    sections: list[tuple[str, int, int, int]] = []
     sec_off = opt_off + opt_size
     for i in range(num_sections):
         off = sec_off + i * 40
         if off + 40 > len(data):
             raise ValueError(f"{path.name}: truncated section table")
         name = data[off : off + 8].rstrip(b"\x00").decode("ascii", errors="replace")
-        vsize, _, rsize = struct.unpack_from("<III", data, off + 8)
-        sections.append((name, vsize, rsize))
+        vsize, vaddr, rsize = struct.unpack_from("<III", data, off + 8)
+        sections.append((name, vsize, vaddr, rsize))
 
     sec_names = {s[0] for s in sections}
-    if ".reloc" not in sec_names:
-        raise ValueError(f"{path.name}: missing .reloc section required for UEFI relocation")
+    if reloc_size > 0 and ".reloc" not in sec_names:
+        raise ValueError(f"{path.name}: non-empty BaseRelocationTable (size={reloc_size}) without .reloc section")
+    if reloc_size > 0 and reloc_rva == 0:
+        raise ValueError(f"{path.name}: BaseRelocationTable has size={reloc_size} but RVA=0")
 
     if subsystem == EFI_RUNTIME_DRIVER and section_align < REQUIRED_RUNTIME_ALIGNMENT:
         raise ValueError(
@@ -69,6 +79,7 @@ def parse_pe_info(path: Path) -> dict[str, object]:
         "subsystem_name": "EFI_RUNTIME_DRIVER" if subsystem == EFI_RUNTIME_DRIVER else "EFI_BOOT_SERVICE_DRIVER",
         "section_align": section_align,
         "file_align": file_align,
+        "reloc_size": reloc_size,
         "sections": [s[0] for s in sections],
         "sha256": hashlib.sha256(data).hexdigest(),
     }
