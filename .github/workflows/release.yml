@@ -157,7 +157,7 @@ jobs:
           DEBUG_ZIP="dist/T2-Drivers-${RELEASE_VERSION}-Debug.zip"
           CHECKSUMS="dist/SHA256SUMS.txt"
 
-          ARGS=(--title "T2-Drivers ${RELEASE_TAG}" --generate-notes)
+          ARGS=(--repo "$GITHUB_REPOSITORY" --title "T2-Drivers ${RELEASE_TAG}" --generate-notes)
           if [ "$IS_PRERELEASE" = "true" ]; then
             ARGS+=(--prerelease)
           fi
