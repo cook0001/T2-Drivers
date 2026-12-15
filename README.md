@@ -57,10 +57,19 @@ Optional `Arguments` flags for hardware A/B isolation:
 
 ## Building & Testing
 
-Run host ASan/UBSan unit tests locally:
+Run host ASan/UBSan unit tests, Clang Static Analyzer, and Python verification tests locally:
 
 ```sh
 make test
+make analyze
+make test-scripts
 ```
 
-GitHub Actions (`.github/workflows/build.yml`) runs `make test` and builds X64 `RELEASE` and `DEBUG` `.efi` binaries + `SHA256SUMS.txt` against `tianocore/edk2` (`edk2-stable202611`) with `CLANGPDB` (`-Wall -Wextra -Werror`, 4 KB `DXE_RUNTIME_DRIVER` section alignment).
+GitHub Actions workflows:
+- `build.yml`: Runs `make test`, `make test-scripts`, builds X64 `RELEASE` and `DEBUG` `.efi` binaries against `tianocore/edk2` (`CLANGPDB`, `-Wall -Wextra -Werror`, 4 KB `DXE_RUNTIME_DRIVER` section alignment), verifies PE headers via `scripts/verify_efi.py`, and generates `SHA256SUMS.txt`.
+- `release.yml`: Validates `v*` release tags against `Makefile` `VERSION`, runs all tests/analyzer/builds, generates SLSA build provenance attestations, and publishes release archives.
+- `analyze.yml` & `codeql.yml`: Clang Static Analyzer and CodeQL C/C++ analysis.
+- `bridgepatcher-check.yml`: Weekly and per-PR static compatibility check against `bridgepatcher/BridgePatcher`'s `config.plist` template and EFI builder.
+- `upstream-check.yml`: Weekly build check against the latest stable `tianocore/edk2` release.
+- `workflow-lint.yml`: `actionlint`, `zizmor`, and issue-template YAML validation.
+- `needs-logs-reply.yml`: Posts PatchCraft Diagnostics private encrypted upload instructions when an issue or PR is labeled `needs-logs`.

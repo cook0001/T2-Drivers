@@ -2,83 +2,125 @@ name: Build T2-Drivers
 
 on:
   push:
-    branches:
-      - main
-    tags:
-      - "v*"
+    branches: [main]
+    tags: ["v*"]
   pull_request:
+    branches: [main]
   workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: build-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   unit-tests:
-    name: Host Unit Tests (ASan/UBSan)
+    name: Host Unit Tests & Script Checks
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - name: Run C unit tests
-        run: make test
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run C host unit tests (ASan/UBSan) and Python script tests
+        run: |
+          set -euo pipefail
+          make clean && make test && make test-scripts
 
   build-efi:
-    name: Build UEFI Drivers (EDK2 CLANGPDB)
+    name: Build & Verify UEFI Drivers (EDK2 CLANGPDB)
     runs-on: ubuntu-24.04
     needs: unit-tests
+    timeout-minutes: 25
     permissions:
-      contents: write
-    env:
-      EDK2_TAG: edk2-stable202611
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: T2DriversPkg
+          persist-credentials: false
+
+      - name: Read version and pinned EDK2 tag from Makefile
+        id: meta
+        run: |
+          set -euo pipefail
+          VERSION="$(awk -F':= *' '/^VERSION[[:space:]]*:=/ {print $2}' T2DriversPkg/Makefile)"
+          EDK2_TAG="$(awk -F':= *' '/^EDK2_TAG[[:space:]]*:=/ {print $2}' T2DriversPkg/Makefile)"
+          {
+            echo "version=$VERSION"
+            echo "edk2_tag=$EDK2_TAG"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Install EDK2 build dependencies
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y build-essential uuid-dev iasl nasm clang lld llvm python3 zip
 
-      - name: Checkout EDK2
-        run: |
-          git clone --depth 1 --branch "${EDK2_TAG}" https://github.com/tianocore/edk2.git edk2
-          git -C edk2 submodule update --init --depth 1 MdePkg/Library/MipiSysTLib/mipisyst BaseTools/Source/C/BrotliCompress/brotli
+      - name: Cache EDK2 checkout and BaseTools
+        id: edk2-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: edk2
+          key: edk2-${{ runner.os }}-${{ steps.meta.outputs.edk2_tag }}
 
-      - name: Build EDK2 BaseTools and T2DriversPkg
+      - name: Checkout EDK2 and build BaseTools
+        if: steps.edk2-cache.outputs.cache-hit != 'true'
+        env:
+          EDK2_TAG: ${{ steps.meta.outputs.edk2_tag }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$EDK2_TAG" https://github.com/tianocore/edk2.git edk2
+          git -C edk2 submodule update --init --depth 1 \
+            MdePkg/Library/MipiSysTLib/mipisyst \
+            BaseTools/Source/C/BrotliCompress/brotli
+          make -C edk2/BaseTools -j"$(nproc)"
+
+      - name: Build and verify RELEASE and DEBUG UEFI drivers
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
           export WORKSPACE="$PWD"
           export PACKAGES_PATH="$PWD/edk2:$PWD"
           export EDK_TOOLS_PATH="$PWD/edk2/BaseTools"
-          make -C edk2/BaseTools -j"$(nproc)"
           source edk2/edksetup.sh --reconfig
-          for target in RELEASE DEBUG; do
-            build -a X64 -b "${target}" -t CLANGPDB -p T2DriversPkg/T2DriversPkg.dsc
-          done
+
           mkdir -p dist/RELEASE dist/DEBUG
           shopt -s nullglob
+          VERIFY_ARGS=()
           for target in RELEASE DEBUG; do
+            build -a X64 -b "${target}" -t CLANGPDB -p T2DriversPkg/T2DriversPkg.dsc
             efis=(Build/T2DriversPkg/"${target}"_CLANGPDB/X64/*.efi)
             test ${#efis[@]} -gt 0
             cp "${efis[@]}" "dist/${target}/"
+            for efi in "dist/${target}"/*.efi; do
+              VERIFY_ARGS+=(--efi "$efi")
+            done
           done
-          (cd dist/RELEASE && zip -9 ../T2-Drivers-RELEASE.zip ./*.efi)
-          (cd dist/DEBUG && zip -9 ../T2-Drivers-DEBUG.zip ./*.efi)
-          (cd dist && sha256sum RELEASE/*.efi DEBUG/*.efi T2-Drivers-RELEASE.zip T2-Drivers-DEBUG.zip > SHA256SUMS.txt)
-          cat dist/SHA256SUMS.txt
 
-      - name: Upload EFI artifacts
-        uses: actions/upload-artifact@v4
+          RELEASE_ZIP="dist/T2-Drivers-${VERSION}-Release.zip"
+          DEBUG_ZIP="dist/T2-Drivers-${VERSION}-Debug.zip"
+          (cd dist/RELEASE && zip -9 "../T2-Drivers-${VERSION}-Release.zip" ./*.efi)
+          (cd dist/DEBUG && zip -9 "../T2-Drivers-${VERSION}-Debug.zip" ./*.efi)
+
+          python3 T2DriversPkg/scripts/verify_efi.py \
+            "${VERIFY_ARGS[@]}" \
+            --asset "$RELEASE_ZIP" \
+            --asset "$DEBUG_ZIP" \
+            --checksum-base dist \
+            --checksums dist/SHA256SUMS.txt \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: T2-Drivers-efi
+          name: T2-Drivers-${{ steps.meta.outputs.version }}
           path: dist/
-
-      - name: Publish Release Assets
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            dist/T2-Drivers-RELEASE.zip \
-            dist/T2-Drivers-DEBUG.zip \
-            dist/SHA256SUMS.txt \
-            --title "T2-Drivers ${GITHUB_REF_NAME}" \
-            --generate-notes

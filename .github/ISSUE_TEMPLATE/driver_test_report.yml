@@ -1,0 +1,43 @@
+name: Hardware Driver Test Report
+description: Report test results for a T2-Drivers UEFI binary on real Apple T2 hardware
+title: "[Hardware Test] <Model> - <Driver>"
+labels: ["hardware-test-report"]
+body:
+  - type: input
+    id: model
+    attributes:
+      label: Mac model identifier
+      description: Output of `sysctl -n hw.model`
+      placeholder: MacBookPro15,1
+    validations:
+      required: true
+  - type: input
+    id: bridgeos
+    attributes:
+      label: T2 bridgeOS firmware version
+      description: Output of `system_profiler SPiBridgeDataType`
+      placeholder: 24P6005
+    validations:
+      required: true
+  - type: input
+    id: driver
+    attributes:
+      label: Driver & build version
+      description: Driver filename, release tag or artifact, and any `UEFI -> Drivers -> Arguments` passed
+      placeholder: T2ShutdownFix.efi v0.1.0 (--all)
+    validations:
+      required: true
+  - type: input
+    id: opencore
+    attributes:
+      label: OpenCore & patcher version
+      placeholder: OpenCore 1.0.9 / BridgePatcher 4.0.0 beta 6
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Test steps and observed result
+      description: Describe the trigger (e.g. dead battery, forced power-off, Windows reboot), driver ordering relative to OpenRuntime.efi, and whether the next Tahoe boot succeeded.
+    validations:
+      required: true

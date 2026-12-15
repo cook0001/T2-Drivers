@@ -3,5 +3,7 @@ Build/
 dist/
 edk2/
 Conf/
+__pycache__/
+*.pyc
 .DS_Store
 *.dSYM/

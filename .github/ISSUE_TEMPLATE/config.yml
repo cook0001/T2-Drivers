@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: PatchCraft Diagnostics
+    url: https://github.com/cook0001/PatchCraft-Diagnostics/releases/latest
+    about: Collect redacted or encrypted macOS and Recovery diagnostic logs

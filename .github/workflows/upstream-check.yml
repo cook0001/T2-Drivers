@@ -1,0 +1,90 @@
+name: Upstream EDK2 Compatibility Check
+
+on:
+  schedule:
+    - cron: "17 6 * * 2" # Tuesdays 06:17 UTC
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: upstream-check-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check-edk2:
+    name: Build against Latest Stable EDK2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: T2DriversPkg
+          persist-credentials: false
+
+      - name: Resolve latest upstream EDK2 stable tag
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          PINNED_EDK2="$(awk -F':= *' '/^EDK2_TAG[[:space:]]*:=/ {print $2}' T2DriversPkg/Makefile)"
+          LATEST_EDK2="$(gh api 'repos/tianocore/edk2/releases?per_page=10' \
+            --jq '[.[] | select(.tag_name | startswith("edk2-stable"))][0].tag_name')"
+
+          {
+            echo "pinned_edk2=$PINNED_EDK2"
+            echo "latest_edk2=$LATEST_EDK2"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Upstream EDK2 Compatibility Check"
+            echo ""
+            echo "| Dependency | Pinned in Makefile | Upstream Latest | Status |"
+            echo "| :--- | :--- | :--- | :--- |"
+            if [ "$PINNED_EDK2" = "$LATEST_EDK2" ]; then
+              echo "| EDK2 | \`$PINNED_EDK2\` | \`$LATEST_EDK2\` | Up to date |"
+            else
+              echo "| EDK2 | \`$PINNED_EDK2\` | \`$LATEST_EDK2\` | Update available |"
+            fi
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install EDK2 build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential uuid-dev iasl nasm clang lld llvm python3
+
+      - name: Build and verify against latest stable EDK2
+        env:
+          LATEST_EDK2: ${{ steps.upstream.outputs.latest_edk2 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$LATEST_EDK2" https://github.com/tianocore/edk2.git edk2
+          git -C edk2 submodule update --init --depth 1 \
+            MdePkg/Library/MipiSysTLib/mipisyst \
+            BaseTools/Source/C/BrotliCompress/brotli
+          make -C edk2/BaseTools -j"$(nproc)"
+
+          export WORKSPACE="$PWD"
+          export PACKAGES_PATH="$PWD/edk2:$PWD"
+          export EDK_TOOLS_PATH="$PWD/edk2/BaseTools"
+          source edk2/edksetup.sh --reconfig
+
+          shopt -s nullglob
+          VERIFY_ARGS=()
+          for target in RELEASE DEBUG; do
+            build -a X64 -b "${target}" -t CLANGPDB -p T2DriversPkg/T2DriversPkg.dsc
+            efis=(Build/T2DriversPkg/"${target}"_CLANGPDB/X64/*.efi)
+            test ${#efis[@]} -gt 0
+            for efi in "${efis[@]}"; do
+              VERIFY_ARGS+=(--efi "$efi")
+            done
+          done
+
+          python3 T2DriversPkg/scripts/verify_efi.py "${VERIFY_ARGS[@]}" --summary "$GITHUB_STEP_SUMMARY"
