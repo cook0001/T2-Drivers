@@ -1,5 +1,10 @@
 # T2-Drivers
 
+> [!CAUTION]
+> **Experimental software — do not use this repository to replace any existing driver, EFI binary, OpenCore component, or macOS/firmware file unless you were explicitly instructed to test a specific build.**
+>
+> This is an experimental R&D repository containing low-level UEFI runtime drivers that hook firmware reset services and interact directly with Apple T2 (`Gibraltar`) protocols, NVRAM, SMC, and RTC CMOS state. Using or substituting these binaries on an active installation without explicit guidance **can and will damage your macOS installation, corrupt NVRAM/RTC/boot state, cause kernel panics or an unbootable system, or result in data loss**. Always maintain a full backup and a separate known-good recovery EFI on external USB media before testing.
+
 Standalone UEFI drivers for Apple T2 (`Gibraltar`) Intel Macs running OpenCore. Built against upstream `tianocore/edk2` (`MdePkg` only) so every driver drops into stock `OpenCorePkg` `EFI/OC/Drivers/` without maintaining an OpenCore fork.
 
 ## Drivers
@@ -73,3 +78,19 @@ GitHub Actions workflows:
 - `upstream-check.yml`: Weekly build check against the latest stable `tianocore/edk2` release.
 - `workflow-lint.yml`: `actionlint`, `zizmor`, and issue-template YAML validation.
 - `needs-logs-reply.yml`: Posts PatchCraft Diagnostics private encrypted upload instructions when an issue or PR is labeled `needs-logs`.
+
+## Legal & Disclaimers
+
+### Experimental Status & No Drop-In Replacement
+All code, prebuilt `.efi` binaries, and release artifacts in this repository are experimental and intended for targeted hardware testing and development only. Do **not** drop these drivers into an existing OpenCore, BridgePatcher, or macOS configuration to replace shipped components unless explicitly directed to test a specific build for an active issue or pull request.
+
+### Assumption of Risk
+UEFI runtime drivers execute with full firmware privilege prior to OS boot and persist across `ExitBootServices`. Misconfiguration, firmware version differences, bridgeOS/T2 state mismatches, or bugs in experimental code can render a machine unbootable, damage an existing OS installation, require a secondary Mac for Apple Configurator DFU Revive/Restore, or cause permanent data loss. By downloading, building, or running anything from this repository, you assume sole responsibility and all associated risks.
+
+### Warranty & Liability Disclaimer
+This project is licensed under the [BSD 3-Clause License](LICENSE).
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; DAMAGED OR UNBOOTABLE SYSTEMS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+### Trademarks & Non-Affiliation
+This is an independent community project and is not affiliated with, endorsed by, sponsored by, or supported by Apple Inc., Acidanthera, or Dortania. Apple, Mac, macOS, FileVault, and Apple T2 are trademarks or registered trademarks of Apple Inc., registered in the U.S. and other countries. All other trademarks belong to their respective owners.
