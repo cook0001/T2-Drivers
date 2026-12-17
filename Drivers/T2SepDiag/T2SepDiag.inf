@@ -1,0 +1,34 @@
+## @file
+#  T2-only UEFI diagnostic snapshot and opt-in SEP recovery tool for OpenCore
+#  Misc -> Tools. Read-only by default; captures redacted multi-GUID NVRAM,
+#  SMC/RTC boot state, and Apple T2 PCIe / SEPM (106b:1802) BAR4 registers.
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = T2SepDiag
+  FILE_GUID                      = 8A3E5C21-6F4B-4D92-B718-3C9E2A14F06D
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 0.1.0
+  ENTRY_POINT                    = T2SepDiagEntryPoint
+
+[Sources]
+  T2SepDiag.h
+  T2SepDiag.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  T2DriversPkg/T2DriversPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+
+[Protocols]
+  gEfiLoadedImageProtocolGuid
+  gEfiPciIoProtocolGuid
+  gEfiSimpleFileSystemProtocolGuid

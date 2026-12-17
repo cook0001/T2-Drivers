@@ -7,9 +7,42 @@
 #include <Uefi.h>
 #endif
 
-// Apple SMC 4CC keys (big-endian u32, verified in macOS boot.efi).
+// Apple SMC 4CC keys (big-endian u32, verified in macOS boot.efi and AppleSMC.kext).
 #define APPLE_SMC_KEY_HBKP              0x48424B50U
 #define APPLE_SMC_HBKP_SIZE             32U
+#define APPLE_SMC_KEY_MSSD              0x4D535344U  // Previous shutdown cause (1 byte, int8)
+#define APPLE_SMC_KEY_MSSP              0x4D535350U  // Sleep/wake progress data (1 byte)
+#define APPLE_SMC_KEY_MSDW              0x4D534457U  // Shutdown imminent flag (1 byte)
+#define APPLE_SMC_KEY_EFBS              0x45464253U  // EFI boot status (1 byte)
+#define APPLE_SMC_KEY_LSSB              0x4C535342U  // System boot/shutdown state (2 bytes)
+#define APPLE_SMC_KEY_OSWD              0x4F535744U  // OS watchdog timer (2 bytes)
+
+// Apple T2 PCIe IDs and SEPM (AppleSEPIntelIOP) BAR4 MMIO offsets
+// (verified in macOS 26.7.3 AppleSEPManager.kext).
+#define APPLE_PCI_VENDOR_ID             0x106BU
+#define APPLE_T2_PCI_DEVICE_ANS2        0x2005U
+#define APPLE_T2_PCI_DEVICE_BCE         0x1801U
+#define APPLE_T2_PCI_DEVICE_SEPM        0x1802U
+#define APPLE_T2_PCI_DEVICE_ADIO        0x1803U
+
+// AppleSEPIntelIOP::start maps kIOPCIConfigBaseAddress4 (PCI offset 0x20 -> BarIndex 4).
+#define APPLE_T2_SEPM_BAR_INDEX         4U
+#define APPLE_T2_SEPM_REG_INBOX_CTRL    0x0108ULL
+#define APPLE_T2_SEPM_REG_OUTBOX_CTRL   0x010CULL
+#define APPLE_T2_SEPM_REG_INBOX_MSG0    0x0810ULL
+#define APPLE_T2_SEPM_REG_INBOX_MSG1    0x0814ULL
+#define APPLE_T2_SEPM_REG_INBOX_MSG2    0x0818ULL
+#define APPLE_T2_SEPM_REG_INBOX_MSG3    0x081CULL
+#define APPLE_T2_SEPM_REG_OUTBOX_MSG0   0x0820ULL
+#define APPLE_T2_SEPM_REG_STATUS        0x8020ULL
+#define APPLE_T2_SEPM_REG_INT_DISABLE   0x8024ULL
+#define APPLE_T2_SEPM_REG_INT_ENABLE    0x8028ULL
+#define APPLE_T2_SEPM_REG_AKF_CTRL0     0x8040ULL
+#define APPLE_T2_SEPM_REG_AKF_CTRL1     0x8048ULL
+
+#define APPLE_T2_SEPM_INBOX_EMPTY_BIT   0x00020000U
+#define APPLE_T2_SEPM_OUTBOX_FULL_BIT   0x00010000U
+#define APPLE_T2_SEPM_INT_MASK          0x00000005U
 
 // boot.efi EB.WL.WLF RTC CMOS offset and record size.
 #define APPLE_RTC_WLF_OFFSET            0xB0U
@@ -177,11 +210,29 @@ typedef struct {
 #define APPLE_EFI_LOGIN_WINDOW_EXIT_GUID \
   { 0x01AAACBA, 0x34AC, 0x42E3, { 0x98, 0x47, 0x66, 0x83, 0x7D, 0xAC, 0x5F, 0x5E } }
 
-// Apple NVRAM variable GUIDs (boot.efi 0xa98e8 / 0xa9490).
+// Apple and UEFI NVRAM variable GUIDs.
 #define APPLE_BOOT_INFO_VARIABLE_GUID \
   { 0x8D63D4FE, 0xBD3C, 0x4AAD, { 0x88, 0x1D, 0x86, 0xFD, 0x97, 0x4B, 0xC1, 0xDF } }
 
 #define APPLE_BOOT_VARIABLE_GUID \
   { 0x7C436110, 0xAB2A, 0x4BBB, { 0xA8, 0x80, 0xFE, 0x41, 0x99, 0x5C, 0x9F, 0x82 } }
+
+#define APPLE_SECURE_BOOT_VARIABLE_GUID \
+  { 0x94B73556, 0x2197, 0x4702, { 0x82, 0xA8, 0x3E, 0x13, 0x37, 0xDA, 0xFB, 0xFB } }
+
+#define APPLE_FAILED_BOOT_VARIABLE_GUID \
+  { 0x5EEB160F, 0x45FB, 0x4CE9, { 0xB4, 0xE3, 0x61, 0x03, 0x59, 0xAB, 0xF6, 0xF8 } }
+
+#define APPLE_IGNITION_VARIABLE_GUID \
+  { 0x40A0DDD2, 0x77F8, 0x4392, { 0xB4, 0xA3, 0x1E, 0x73, 0x04, 0x20, 0x65, 0x16 } }
+
+#define APPLE_VENDOR_VARIABLE_GUID \
+  { 0x4D1EDE05, 0x38C7, 0x4A6A, { 0x9C, 0xC6, 0x4B, 0xCC, 0xA8, 0xB3, 0x8C, 0x14 } }
+
+#define OPENCORE_VENDOR_VARIABLE_GUID \
+  { 0x4D1FDA02, 0x38C7, 0x4A6A, { 0x9C, 0xC6, 0x4B, 0xCC, 0xA8, 0xB3, 0x01, 0x02 } }
+
+#define UEFI_GLOBAL_VARIABLE_GUID_INIT \
+  { 0x8BE4DF61, 0x93CA, 0x11D2, { 0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C } }
 
 #endif // APPLE_T2_PROTOCOLS_H

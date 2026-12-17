@@ -16,11 +16,35 @@ import sys
 from pathlib import Path
 
 FLAG_RE = re.compile(r'T2TokenEqualsAscii\s*\([^,]+,[^,]+,\s*"(--[a-z0-9-]+|-v)"\s*\)')
+README_SECTION_RE = re.compile(r"^###\s+`(T2[A-Za-z0-9_]+\.efi)`\s*$")
 README_FLAG_RE = re.compile(r"\|\s*`(--[a-z0-9-]+)`")
 INF_BASE_NAME_RE = re.compile(r"^\s*BASE_NAME\s*=\s*(\S+)\s*$", re.MULTILINE)
 INF_MODULE_TYPE_RE = re.compile(r"^\s*MODULE_TYPE\s*=\s*(\S+)\s*$", re.MULTILINE)
 DSC_INF_RE = re.compile(r"^\s*T2DriversPkg/(Drivers/[^\s]+\.inf)\s*$", re.MULTILINE)
 T2_EFI_NAME_RE = re.compile(r"\b(T2[A-Za-z0-9_]+\.efi)\b")
+
+
+def extract_readme_flags(readme_text: str) -> tuple[dict[str, set[str]], set[str]]:
+    by_driver: dict[str, set[str]] = {}
+    orphan: set[str] = set()
+    current: str | None = None
+
+    for line in readme_text.splitlines():
+        m_sec = README_SECTION_RE.match(line.strip())
+        if m_sec:
+            current = m_sec.group(1)
+            by_driver.setdefault(current, set())
+            continue
+        if line.startswith("## ") or line.startswith("### "):
+            current = None
+            continue
+        for flag in README_FLAG_RE.findall(line):
+            if current is not None:
+                by_driver.setdefault(current, set()).add(flag)
+            else:
+                orphan.add(flag)
+
+    return by_driver, orphan
 
 
 def discover_drivers(root: Path) -> dict[str, dict[str, object]]:
@@ -85,6 +109,7 @@ def run_checks(root: Path, bridgepatcher: Path) -> list[dict[str, str]]:
 
     readme_path = root / "README.md"
     readme_text = readme_path.read_text(encoding="utf-8") if readme_path.is_file() else ""
+    readme_flags_by_driver, orphan_readme_flags = extract_readme_flags(readme_text)
 
     for efi_name, info in sorted(drivers.items()):
         inf_rel = str(info["inf_rel"])
@@ -111,12 +136,15 @@ def run_checks(root: Path, bridgepatcher: Path) -> list[dict[str, str]]:
                 "T2DriversPkg.dsc is missing 4 KB DXE_RUNTIME_DRIVER section alignment flags.",
             )
 
-        if efi_name == "T2ShutdownFix.efi":
-            readme_flags = set(README_FLAG_RE.findall(readme_text))
-            for f in sorted(readme_flags - flags):
-                add("readme-flag-unknown", efi_name, f"README.md documents flag `{f}` not parsed in {efi_name}.")
-            for f in sorted({x for x in flags if x.startswith("--")} - readme_flags):
-                add("readme-flag-missing", efi_name, f"{efi_name} parses flag `{f}` that is undocumented in README.md.")
+        doc_flags = readme_flags_by_driver.get(efi_name, set())
+        code_long_flags = {x for x in flags if x.startswith("--")}
+        for f in sorted(doc_flags - code_long_flags):
+            add("readme-flag-unknown", efi_name, f"README.md documents flag `{f}` not parsed in {efi_name}.")
+        for f in sorted(code_long_flags - doc_flags):
+            add("readme-flag-missing", efi_name, f"{efi_name} parses flag `{f}` that is undocumented in README.md.")
+
+    for f in sorted(orphan_readme_flags):
+        add("readme-flag-unknown", "README.md", f"README.md documents flag `{f}` outside a driver section.")
 
     # Inspect BridgePatcher config.plist statically
     cfg_path = bridgepatcher / "payloads" / "Config" / "config.plist"
@@ -144,6 +172,12 @@ def run_checks(root: Path, bridgepatcher: Path) -> list[dict[str, str]]:
                 f"BridgePatcher config.plist references `{path_val}` which does not exist in T2-Drivers.",
             )
             continue
+        if drivers[path_val]["module_type"] == "UEFI_APPLICATION":
+            add(
+                "bridgepatcher-tool-in-drivers",
+                path_val,
+                f"`{path_val}` is a UEFI_APPLICATION and belongs in Misc -> Tools, not UEFI -> Drivers.",
+            )
         if entry.get("Enabled") is True:
             add(
                 "bridgepatcher-template-enabled",
@@ -167,6 +201,36 @@ def run_checks(root: Path, bridgepatcher: Path) -> list[dict[str, str]]:
                         "bridgepatcher-unknown-arg",
                         path_val,
                         f"BridgePatcher config.plist passes unknown argument `{tok}` to `{path_val}`.",
+                    )
+
+    for entry in cfg.get("Misc", {}).get("Tools", []):
+        if not isinstance(entry, dict):
+            continue
+        path_val = str(entry.get("Path", ""))
+        if not T2_EFI_NAME_RE.fullmatch(path_val):
+            continue
+        if path_val not in drivers:
+            add(
+                "bridgepatcher-unknown-driver",
+                path_val,
+                f"BridgePatcher config.plist Misc->Tools references `{path_val}` which does not exist in T2-Drivers.",
+            )
+            continue
+        if entry.get("Enabled") is True:
+            add(
+                "bridgepatcher-template-enabled",
+                path_val,
+                f"`{path_val}` must be Enabled=false in BridgePatcher's shared config.plist template.",
+            )
+        arg_str = str(entry.get("Arguments", "")).strip()
+        if arg_str:
+            known_flags = set(drivers[path_val]["flags"])
+            for tok in arg_str.split():
+                if tok.startswith("-") and tok.lower() not in known_flags:
+                    add(
+                        "bridgepatcher-unknown-arg",
+                        path_val,
+                        f"BridgePatcher config.plist Misc->Tools passes unknown argument `{tok}` to `{path_val}`.",
                     )
 
     # Inspect BridgePatcher Python EFI builder and payload updater literals statically via AST

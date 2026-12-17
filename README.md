@@ -9,9 +9,10 @@ Standalone UEFI drivers for Apple T2 (`Gibraltar`) Intel Macs running OpenCore. 
 
 ## Drivers
 
-| Driver | Module Type | Purpose |
+| Binary | Module Type | Purpose |
 | :--- | :--- | :--- |
 | `T2ShutdownFix.efi` | `DXE_RUNTIME_DRIVER` | Intercepts `EfiResetShutdown` during UEFI Boot Services on verified T2 Macs to run `boot.efi`'s pre-shutdown steps before forwarding to `gRT->ResetSystem`. |
+| `T2SepDiag.efi` | `UEFI_APPLICATION` | OpenCore `Misc -> Tools` diagnostic tool for T2 Macs. Read-only by default; captures redacted multi-GUID NVRAM, SMC/RTC boot keys, and `106b:*` / `SEPM` (`106b:1802`) BAR4 mailbox registers to the ESP, with opt-in experimental SEP recovery flags. |
 
 ### `T2ShutdownFix.efi`
 
@@ -52,6 +53,54 @@ Optional `Arguments` flags for hardware A/B isolation:
 | `--debuglog` | Call `gAppleDebugLogProtocolGuid->WriteFiles()` if present. |
 | `--dry-run` | Verify T2 detection and parse arguments without hooking `gRT->ResetSystem`. |
 | `--verbose` / `-v` | Log step execution lines to `AppleDebugLog->Print`. |
+
+### `T2SepDiag.efi`
+
+OpenCore `Misc -> Tools` UEFI application for investigating Apple T2 `AppleKeyStore: sks request timeout` / `SEP Panic: :SEPD/MDMA` boot wedges. Default mode (no action flags) performs zero hardware writes and saves a redacted text report to `\EFI\T2SepDiag-YYYYMMDD-HHMMSS.txt` (falling back to `\EFI\T2SepDiag.txt` if UEFI RTC time is unavailable) on the launch ESP.
+
+What it captures in read-only mode:
+- **RTC CMOS & SMC:** `EB.WL.WLF` (`0xB0..0xB3`), `HBKP` presence (`nonzero` vs `all-zero`, key bytes never printed), and verified `AppleSMC` keys (`MSSD`, `MSSP`, `MSDW`, `EFBS`, `LSSB`, `OSWD`).
+- **Apple PCIe (`106b:*`) & `SEPM` (`106b:1802`) BAR4 MMIO:** BDF, Command/Status, BAR0..BAR5, PMCSR power state (`D0`–`D3hot`), PCIe Device Capabilities/Control/Status, and read-only `106b:1802` BAR4 mailbox registers (`0x0108` `INBOX_CTRL`, `0x010C` `OUTBOX_CTRL`, `0x8020` status, `0x8024`/`0x8028` interrupt masks, `0x8040`/`0x8048` `AKF_CTRL`). Never reads `0x0810..0x081C` (`INBOX_MSG`) in read-only mode so FIFO state is untouched.
+- **All-GUID NVRAM (redacted):** Enumerates every UEFI NVRAM variable across all GUIDs (`AppleBoot`, `AppleSecureBoot`, `AppleFailedBoot`, `AppleIgnition`, `AppleBootInfo`, `AppleVendor`, `OpenCore`, `EfiGlobal`, and custom GUIDs). Personal, authentication, hardware-ID, and key variables (`fmm-*`, `mobileme`, `bluetooth*`, `good-samaritan*`, `IDInstaller*`, `ApECID`, `boot-info-payload`, `HBKP`, tokens, credentials, keys) are length-probed without copying payload bytes and emitted as `[REDACTED N bytes]`.
+
+Place `T2SepDiag.efi` in `EFI/OC/Tools/` and add an entry under `Misc -> Tools` in `config.plist`:
+
+```xml
+<dict>
+  <key>Arguments</key>
+  <string></string>
+  <key>Auxiliary</key>
+  <true/>
+  <key>Comment</key>
+  <string>T2 SEP read-only UEFI diagnostics</string>
+  <key>Enabled</key>
+  <true/>
+  <key>Flavour</key>
+  <string>Auto</string>
+  <key>FullNvramAccess</key>
+  <true/>
+  <key>Name</key>
+  <string>T2SepDiag</string>
+  <key>Path</key>
+  <string>T2SepDiag.efi</string>
+  <key>RealPath</key>
+  <false/>
+  <key>TextMode</key>
+  <true/>
+</dict>
+```
+
+Optional `Arguments` flags (leave empty for read-only snapshot):
+
+| Flag | Action |
+| :--- | :--- |
+| `--drain-sep` | Experimental: after capturing BEFORE state, pop up to 64 unread 128-bit messages from `106b:1802` BAR4 `0x0810..0x081C` while `INBOX_CTRL` bit 17 is clear, then re-capture AFTER state. |
+| `--rearm-sep` | Experimental: mirror `AppleSEPIntelIOP::_startCPUGated` (`INT_DISABLE=5`, drain unread inbox messages, `AKF_CTRL0=0`, `AKF_CTRL1=1`, `INT_ENABLE=5`), then re-capture AFTER state. |
+| `--flr-sep` | Experimental: issue a PCIe Function Level Reset (`DevCtl` bit 15) on `106b:1802` if `DevCap` bit 28 is advertised, wait for `0x106B` recovery, restore any cleared BARs/Command, and re-capture AFTER state. |
+| `--dry-run` | Verify T2 detection and parse arguments without accessing PCI, SMC, RTC, NVRAM, or the ESP. |
+| `--no-file` | Skip writing the report file to the ESP (console output only). |
+| `--no-pause` | Exit immediately without waiting for a keypress. |
+| `--verbose` / `-v` | Print the full report to console and mirror output to `AppleDebugLog->Print` if present. |
 
 ## Adding New T2 Drivers
 

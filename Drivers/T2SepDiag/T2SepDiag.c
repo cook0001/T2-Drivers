@@ -1,0 +1,1948 @@
+#include "T2SepDiag.h"
+
+STATIC EFI_GUID  mAppleSystemInfoProtocolGuid  = APPLE_T2_SYSTEM_INFO_PROTOCOL_GUID;
+STATIC EFI_GUID  mAppleGebkProtocolGuid        = APPLE_T2_GEBK_PROTOCOL_GUID;
+STATIC EFI_GUID  mAppleSmcIoProtocolGuid       = APPLE_T2_SMC_IO_PROTOCOL_GUID;
+STATIC EFI_GUID  mAppleRtcRamProtocolGuid      = APPLE_T2_RTC_RAM_PROTOCOL_GUID;
+STATIC EFI_GUID  mAppleDebugLogProtocolGuid    = APPLE_T2_DEBUG_LOG_PROTOCOL_GUID;
+
+STATIC CONST EFI_GUID  mGuidAppleBoot        = APPLE_BOOT_VARIABLE_GUID;
+STATIC CONST EFI_GUID  mGuidAppleSecureBoot  = APPLE_SECURE_BOOT_VARIABLE_GUID;
+STATIC CONST EFI_GUID  mGuidAppleFailedBoot  = APPLE_FAILED_BOOT_VARIABLE_GUID;
+STATIC CONST EFI_GUID  mGuidAppleIgnition    = APPLE_IGNITION_VARIABLE_GUID;
+STATIC CONST EFI_GUID  mGuidAppleBootInfo    = APPLE_BOOT_INFO_VARIABLE_GUID;
+STATIC CONST EFI_GUID  mGuidAppleVendor      = APPLE_VENDOR_VARIABLE_GUID;
+STATIC CONST EFI_GUID  mGuidOpenCore         = OPENCORE_VENDOR_VARIABLE_GUID;
+STATIC CONST EFI_GUID  mGuidEfiGlobal        = UEFI_GLOBAL_VARIABLE_GUID_INIT;
+
+typedef struct {
+  CHAR8    *Data;
+  UINTN    Size;
+  UINTN    Capacity;
+  BOOLEAN  Truncated;
+} T2_REPORT_BUF;
+
+typedef struct {
+  BOOLEAN  Valid;
+  BOOLEAN  AllOnes;
+  UINT32   InboxCtrl;
+  UINT32   OutboxCtrl;
+  UINT32   Status;
+  UINT32   IntDisable;
+  UINT32   IntEnable;
+  UINT32   AkfCtrl0;
+  UINT32   AkfCtrl1;
+} T2_SEPM_BAR4_STATE;
+
+typedef struct {
+  UINT16   VendorId;
+  UINT16   DeviceId;
+  UINT16   Command;
+  UINT16   Status;
+  UINT8    RevisionId;
+  UINT8    ClassCode[3];
+  UINT8    HeaderType;
+  UINT32   Bar[6];
+  UINT16   SubsysVendor;
+  UINT16   SubsysId;
+  UINT8    PmCapOff;
+  UINT16   PmCsr;
+  UINT8    PcieCapOff;
+  UINT32   PcieDevCap;
+  UINT16   PcieDevCtl;
+  UINT16   PcieDevSts;
+  UINT16   PcieLinkSts;
+} T2_PCI_INFO;
+
+STATIC CONST CHAR8  mHexDigits[] = "0123456789ABCDEF";
+
+STATIC
+VOID
+T2SecureZeroMem (
+  OUT VOID   *Buffer,
+  IN  UINTN  Length
+  )
+{
+  volatile UINT8  *Ptr;
+  UINTN           Index;
+
+  Ptr = (volatile UINT8 *)Buffer;
+  for (Index = 0; Index < Length; ++Index) {
+    Ptr[Index] = 0;
+  }
+}
+
+STATIC
+BOOLEAN
+T2IsSpace (
+  IN CHAR16  Ch
+  )
+{
+  return (Ch == L' ' || Ch == L'\t' || Ch == L'\r' || Ch == L'\n');
+}
+
+STATIC
+CHAR16
+T2ToLower (
+  IN CHAR16  Ch
+  )
+{
+  if (Ch >= L'A' && Ch <= L'Z') {
+    return (CHAR16)(Ch + (L'a' - L'A'));
+  }
+  return Ch;
+}
+
+STATIC
+BOOLEAN
+T2TokenEqualsAscii (
+  IN CONST CHAR16  *Token,
+  IN UINTN         TokenLen,
+  IN CONST CHAR8   *Expected
+  )
+{
+  UINTN  Index;
+
+  for (Index = 0; Index < TokenLen; ++Index) {
+    if (Expected[Index] == '\0') {
+      return FALSE;
+    }
+    if (T2ToLower (Token[Index]) != (CHAR16)(UINT8)Expected[Index]) {
+      return FALSE;
+    }
+  }
+
+  return Expected[TokenLen] == '\0';
+}
+
+STATIC
+BOOLEAN
+T2ContainsCaseInsensitiveAscii (
+  IN CONST CHAR16  *Haystack,
+  IN CONST CHAR8   *Needle
+  )
+{
+  UINTN  Pos;
+  UINTN  Match;
+
+  if (Haystack == NULL || Needle == NULL || Needle[0] == '\0') {
+    return FALSE;
+  }
+
+  for (Pos = 0; Haystack[Pos] != L'\0'; ++Pos) {
+    Match = 0;
+    while (Needle[Match] != '\0' && Haystack[Pos + Match] != L'\0') {
+      if (T2ToLower (Haystack[Pos + Match]) != (CHAR16)(UINT8)Needle[Match]) {
+        break;
+      }
+      ++Match;
+    }
+    if (Needle[Match] == '\0') {
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+VOID
+T2SepDiagParseLoadOptions (
+  IN  CONST CHAR16        *Options OPTIONAL,
+  IN  UINTN               OptionsSizeBytes,
+  OUT T2_SEP_DIAG_CONFIG  *Config
+  )
+{
+  UINTN  MaxChars;
+  UINTN  Pos;
+  UINTN  Start;
+  UINTN  Len;
+
+  Config->ActionMask = 0;
+  Config->DryRun     = FALSE;
+  Config->NoFile     = FALSE;
+  Config->NoPause    = FALSE;
+  Config->Verbose    = FALSE;
+
+  if (Options == NULL || OptionsSizeBytes < sizeof (CHAR16)) {
+    return;
+  }
+
+  MaxChars = OptionsSizeBytes / sizeof (CHAR16);
+  Pos      = 0;
+
+  while (Pos < MaxChars && Options[Pos] != L'\0') {
+    while (Pos < MaxChars && Options[Pos] != L'\0' && T2IsSpace (Options[Pos])) {
+      ++Pos;
+    }
+    if (Pos >= MaxChars || Options[Pos] == L'\0') {
+      break;
+    }
+
+    Start = Pos;
+    while (Pos < MaxChars && Options[Pos] != L'\0' && !T2IsSpace (Options[Pos])) {
+      ++Pos;
+    }
+    Len = Pos - Start;
+
+    if (T2TokenEqualsAscii (&Options[Start], Len, "--drain-sep")) {
+      Config->ActionMask |= T2_SEP_ACTION_DRAIN;
+    } else if (T2TokenEqualsAscii (&Options[Start], Len, "--rearm-sep")) {
+      Config->ActionMask |= T2_SEP_ACTION_REARM;
+    } else if (T2TokenEqualsAscii (&Options[Start], Len, "--flr-sep")) {
+      Config->ActionMask |= T2_SEP_ACTION_FLR;
+    } else if (T2TokenEqualsAscii (&Options[Start], Len, "--dry-run")) {
+      Config->DryRun = TRUE;
+    } else if (T2TokenEqualsAscii (&Options[Start], Len, "--no-file")) {
+      Config->NoFile = TRUE;
+    } else if (T2TokenEqualsAscii (&Options[Start], Len, "--no-pause")) {
+      Config->NoPause = TRUE;
+    } else if (T2TokenEqualsAscii (&Options[Start], Len, "--verbose")
+               || T2TokenEqualsAscii (&Options[Start], Len, "-v"))
+    {
+      Config->Verbose = TRUE;
+    }
+  }
+}
+
+BOOLEAN
+T2SepDiagShouldRedactVar (
+  IN CONST CHAR16  *Name
+  )
+{
+  // Lowercase substrings for personal, auth, hardware-ID, and key material NVRAM values.
+  STATIC CONST CHAR8 *CONST  kSensitiveNeedles[] = {
+    "fmm-",
+    "fm-",
+    "mobileme",
+    "icloud",
+    "appleid",
+    "good-samaritan",
+    "bluetooth",
+    "wifi",
+    "network",
+    "location",
+    "token",
+    "password",
+    "passwd",
+    "secret",
+    "credential",
+    "private",
+    "efilogin",
+    "login",
+    "key",
+    "hbkp",
+    "boot-info-payload",
+    "idinstaller",
+    "apecid",
+    "ecid",
+    "serial",
+    "mlb",
+    "rom",
+    "system-id"
+  };
+
+  UINTN  Index;
+
+  if (Name == NULL || Name[0] == L'\0') {
+    return TRUE;
+  }
+
+  for (Index = 0; Index < sizeof (kSensitiveNeedles) / sizeof (kSensitiveNeedles[0]); ++Index) {
+    if (T2ContainsCaseInsensitiveAscii (Name, kSensitiveNeedles[Index])) {
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+STATIC
+VOID
+T2DebugLogPrint (
+  IN BOOLEAN       Verbose,
+  IN CONST CHAR8   *Message
+  )
+{
+  EFI_STATUS                   Status;
+  APPLE_T2_DEBUG_LOG_PROTOCOL  *DebugLog;
+
+  if (!Verbose || gBS == NULL || Message == NULL) {
+    return;
+  }
+
+  DebugLog = NULL;
+  Status   = gBS->LocateProtocol (&mAppleDebugLogProtocolGuid, NULL, (VOID **)&DebugLog);
+  if (!EFI_ERROR (Status)
+      && DebugLog != NULL
+      && DebugLog->Revision >= APPLE_DEBUG_LOG_MIN_REVISION
+      && DebugLog->Print != NULL)
+  {
+    DebugLog->Print (Message);
+  }
+}
+
+STATIC
+VOID
+T2ConPrintAscii (
+  IN BOOLEAN      Verbose,
+  IN CONST CHAR8  *Text
+  )
+{
+  CHAR16  Chunk[128];
+  UINTN   OutPos;
+  UINTN   InPos;
+  CHAR8   Ch;
+
+  if (Text == NULL) {
+    return;
+  }
+
+  T2DebugLogPrint (Verbose, Text);
+
+  if (gST == NULL || gST->ConOut == NULL || gST->ConOut->OutputString == NULL) {
+    return;
+  }
+
+  OutPos = 0;
+  for (InPos = 0; Text[InPos] != '\0'; ++InPos) {
+    Ch = Text[InPos];
+    if (Ch == '\n') {
+      if (OutPos + 2 >= (sizeof (Chunk) / sizeof (Chunk[0]))) {
+        Chunk[OutPos] = L'\0';
+        gST->ConOut->OutputString (gST->ConOut, Chunk);
+        OutPos = 0;
+      }
+      Chunk[OutPos++] = L'\r';
+      Chunk[OutPos++] = L'\n';
+    } else {
+      if (OutPos + 1 >= (sizeof (Chunk) / sizeof (Chunk[0]))) {
+        Chunk[OutPos] = L'\0';
+        gST->ConOut->OutputString (gST->ConOut, Chunk);
+        OutPos = 0;
+      }
+      Chunk[OutPos++] = (CHAR16)(UINT8)Ch;
+    }
+  }
+
+  if (OutPos > 0) {
+    Chunk[OutPos] = L'\0';
+    gST->ConOut->OutputString (gST->ConOut, Chunk);
+  }
+}
+
+STATIC
+VOID
+T2BufInit (
+  OUT T2_REPORT_BUF  *Buf,
+  IN  CHAR8          *Storage,
+  IN  UINTN          Capacity
+  )
+{
+  Buf->Data      = Storage;
+  Buf->Size      = 0;
+  Buf->Capacity  = Capacity;
+  Buf->Truncated = FALSE;
+  if (Storage != NULL && Capacity > 0) {
+    Storage[0] = '\0';
+  }
+}
+
+STATIC
+VOID
+T2BufAppendChar (
+  IN OUT T2_REPORT_BUF  *Buf,
+  IN     CHAR8          Ch
+  )
+{
+  if (Buf->Data == NULL || Buf->Capacity <= 1) {
+    Buf->Truncated = TRUE;
+    return;
+  }
+  if (Buf->Size + 1 >= Buf->Capacity) {
+    Buf->Truncated = TRUE;
+    return;
+  }
+  Buf->Data[Buf->Size++] = Ch;
+  Buf->Data[Buf->Size]   = '\0';
+}
+
+STATIC
+VOID
+T2BufAppendAscii (
+  IN OUT T2_REPORT_BUF  *Buf,
+  IN     CONST CHAR8    *Str
+  )
+{
+  UINTN  Index;
+
+  if (Str == NULL) {
+    return;
+  }
+  for (Index = 0; Str[Index] != '\0'; ++Index) {
+    T2BufAppendChar (Buf, Str[Index]);
+  }
+}
+
+STATIC
+VOID
+T2BufAppendChar16AsAscii (
+  IN OUT T2_REPORT_BUF  *Buf,
+  IN     CONST CHAR16   *Str
+  )
+{
+  UINTN   Index;
+  CHAR16  Ch;
+
+  if (Str == NULL) {
+    return;
+  }
+  for (Index = 0; Str[Index] != L'\0'; ++Index) {
+    Ch = Str[Index];
+    if (Ch >= 0x20 && Ch <= 0x7E) {
+      T2BufAppendChar (Buf, (CHAR8)Ch);
+    } else {
+      T2BufAppendChar (Buf, '?');
+    }
+  }
+}
+
+STATIC
+VOID
+T2BufAppendHex (
+  IN OUT T2_REPORT_BUF  *Buf,
+  IN     UINT64         Value,
+  IN     UINTN          Digits
+  )
+{
+  UINTN  Shift;
+
+  if (Digits == 0 || Digits > 16) {
+    return;
+  }
+
+  for (Shift = Digits; Shift > 0; --Shift) {
+    UINTN  Nibble = (UINTN)((Value >> ((Shift - 1U) * 4U)) & 0xFU);
+    T2BufAppendChar (Buf, mHexDigits[Nibble]);
+  }
+}
+
+STATIC
+VOID
+T2BufAppendDec (
+  IN OUT T2_REPORT_BUF  *Buf,
+  IN     UINT64         Value
+  )
+{
+  CHAR8  Tmp[24];
+  UINTN  Count;
+
+  if (Value == 0) {
+    T2BufAppendChar (Buf, '0');
+    return;
+  }
+
+  Count = 0;
+  while (Value > 0 && Count < sizeof (Tmp)) {
+    Tmp[Count++] = (CHAR8)('0' + (Value % 10U));
+    Value       /= 10U;
+  }
+
+  while (Count > 0) {
+    T2BufAppendChar (Buf, Tmp[--Count]);
+  }
+}
+
+STATIC
+VOID
+T2BufAppendSignedInt8 (
+  IN OUT T2_REPORT_BUF  *Buf,
+  IN     INT8           Value
+  )
+{
+  UINT64  AbsVal;
+
+  if (Value < 0) {
+    T2BufAppendChar (Buf, '-');
+    AbsVal = (UINT64)(-(INT16)Value);
+  } else {
+    AbsVal = (UINT64)(UINT8)Value;
+  }
+  T2BufAppendDec (Buf, AbsVal);
+}
+
+STATIC
+VOID
+T2BufAppendHexBytes (
+  IN OUT T2_REPORT_BUF  *Buf,
+  IN     CONST UINT8    *Bytes,
+  IN     UINTN          Count
+  )
+{
+  UINTN  Index;
+
+  for (Index = 0; Index < Count; ++Index) {
+    if (Index > 0) {
+      T2BufAppendChar (Buf, ' ');
+    }
+    T2BufAppendHex (Buf, Bytes[Index], 2);
+  }
+}
+
+STATIC
+VOID
+T2BufAppendGuid (
+  IN OUT T2_REPORT_BUF   *Buf,
+  IN     CONST EFI_GUID  *Guid
+  )
+{
+  UINTN  Index;
+
+  T2BufAppendHex (Buf, Guid->Data1, 8);
+  T2BufAppendChar (Buf, '-');
+  T2BufAppendHex (Buf, Guid->Data2, 4);
+  T2BufAppendChar (Buf, '-');
+  T2BufAppendHex (Buf, Guid->Data3, 4);
+  T2BufAppendChar (Buf, '-');
+  T2BufAppendHex (Buf, Guid->Data4[0], 2);
+  T2BufAppendHex (Buf, Guid->Data4[1], 2);
+  T2BufAppendChar (Buf, '-');
+  for (Index = 2; Index < 8; ++Index) {
+    T2BufAppendHex (Buf, Guid->Data4[Index], 2);
+  }
+}
+
+STATIC
+VOID
+T2BufAppend4CC (
+  IN OUT T2_REPORT_BUF  *Buf,
+  IN     UINT32         Key
+  )
+{
+  T2BufAppendChar (Buf, (CHAR8)((Key >> 24) & 0xFFU));
+  T2BufAppendChar (Buf, (CHAR8)((Key >> 16) & 0xFFU));
+  T2BufAppendChar (Buf, (CHAR8)((Key >> 8) & 0xFFU));
+  T2BufAppendChar (Buf, (CHAR8)(Key & 0xFFU));
+}
+
+STATIC
+CONST CHAR8 *
+T2GuidLabel (
+  IN CONST EFI_GUID  *Guid
+  )
+{
+  if (CompareGuid (Guid, &mGuidAppleBoot)) {
+    return "AppleBoot";
+  }
+  if (CompareGuid (Guid, &mGuidAppleSecureBoot)) {
+    return "AppleSecureBoot";
+  }
+  if (CompareGuid (Guid, &mGuidAppleFailedBoot)) {
+    return "AppleFailedBoot";
+  }
+  if (CompareGuid (Guid, &mGuidAppleIgnition)) {
+    return "AppleIgnition";
+  }
+  if (CompareGuid (Guid, &mGuidAppleBootInfo)) {
+    return "AppleBootInfo";
+  }
+  if (CompareGuid (Guid, &mGuidAppleVendor)) {
+    return "AppleVendor";
+  }
+  if (CompareGuid (Guid, &mGuidOpenCore)) {
+    return "OpenCore";
+  }
+  if (CompareGuid (Guid, &mGuidEfiGlobal)) {
+    return "EfiGlobal";
+  }
+  return NULL;
+}
+
+STATIC
+CONST CHAR8 *
+T2ApplePciDeviceLabel (
+  IN UINT16  DeviceId
+  )
+{
+  switch (DeviceId) {
+    case APPLE_T2_PCI_DEVICE_ANS2:
+      return "ANS2 (T2 NVMe)";
+    case APPLE_T2_PCI_DEVICE_BCE:
+      return "BCE (Bridge Controller)";
+    case APPLE_T2_PCI_DEVICE_SEPM:
+      return "SEPM (AppleSEPIntelIOP)";
+    case APPLE_T2_PCI_DEVICE_ADIO:
+      return "ADIO (Bridge Audio)";
+    default:
+      return "Apple PCIe Function";
+  }
+}
+
+STATIC
+BOOLEAN
+T2IsGibraltarPlatform (
+  VOID
+  )
+{
+  EFI_STATUS                     Status;
+  APPLE_T2_SYSTEM_INFO_PROTOCOL  *SystemInfo;
+
+  SystemInfo = NULL;
+  Status = gBS->LocateProtocol (
+                  &mAppleSystemInfoProtocolGuid,
+                  NULL,
+                  (VOID **)&SystemInfo
+                  );
+  if (EFI_ERROR (Status) || SystemInfo == NULL || SystemInfo->IsGibraltar == NULL) {
+    return FALSE;
+  }
+
+  return SystemInfo->IsGibraltar (SystemInfo);
+}
+
+STATIC
+VOID
+T2DumpRtcAndSmc (
+  IN OUT T2_REPORT_BUF  *Report,
+  IN OUT T2_REPORT_BUF  *Summary
+  )
+{
+  STATIC CONST struct {
+    UINT32       Key;
+    UINT8        Size;
+    BOOLEAN      SignedInt8;
+    CONST CHAR8  *Desc;
+  } kSmcKeys[] = {
+    { APPLE_SMC_KEY_MSSD, 1, TRUE,  "PrevShutdownCause" },
+    { APPLE_SMC_KEY_MSSP, 1, FALSE, "SleepWakeProgress" },
+    { APPLE_SMC_KEY_MSDW, 1, FALSE, "ShutdownImminent"  },
+    { APPLE_SMC_KEY_EFBS, 1, FALSE, "EfiBootStatus"     },
+    { APPLE_SMC_KEY_LSSB, 2, FALSE, "SystemBootState"   },
+    { APPLE_SMC_KEY_OSWD, 2, FALSE, "OsWatchdog"        }
+  };
+
+  EFI_STATUS                 Status;
+  APPLE_T2_RTC_RAM_PROTOCOL  *RtcRam;
+  APPLE_T2_GEBK_PROTOCOL     *Gebk;
+  APPLE_T2_SMC_IO_PROTOCOL   *SmcIo;
+  UINT8                      WlfBuf[APPLE_RTC_WLF_SIZE];
+  UINT8                      KeyBuf[APPLE_SMC_HBKP_SIZE];
+  UINTN                      KeySize;
+  UINTN                      Idx;
+  UINTN                      ByteIdx;
+  BOOLEAN                    NonZero;
+
+  T2BufAppendAscii (Report, "\n[RTC CMOS]\n");
+  RtcRam = NULL;
+  Status = gBS->LocateProtocol (&mAppleRtcRamProtocolGuid, NULL, (VOID **)&RtcRam);
+  if (!EFI_ERROR (Status) && RtcRam != NULL && RtcRam->ReadMemory != NULL) {
+    ZeroMem (WlfBuf, sizeof (WlfBuf));
+    Status = RtcRam->ReadMemory (RtcRam, WlfBuf, sizeof (WlfBuf), APPLE_RTC_WLF_OFFSET);
+    if (!EFI_ERROR (Status)) {
+      T2BufAppendAscii (Report, "EB.WL.WLF (0xB0..0xB3): ");
+      T2BufAppendHexBytes (Report, WlfBuf, sizeof (WlfBuf));
+      T2BufAppendChar (Report, '\n');
+
+      T2BufAppendAscii (Summary, "RTC WLF (0xB0): ");
+      T2BufAppendHexBytes (Summary, WlfBuf, sizeof (WlfBuf));
+      T2BufAppendChar (Summary, '\n');
+    } else {
+      T2BufAppendAscii (Report, "EB.WL.WLF read failed: status=0x");
+      T2BufAppendHex (Report, (UINT64)Status, 16);
+      T2BufAppendChar (Report, '\n');
+    }
+  } else {
+    T2BufAppendAscii (Report, "AppleRtcRam protocol unavailable\n");
+  }
+
+  T2BufAppendAscii (Report, "\n[SMC & HBKP]\n");
+
+  Gebk   = NULL;
+  Status = gBS->LocateProtocol (&mAppleGebkProtocolGuid, NULL, (VOID **)&Gebk);
+  if (!EFI_ERROR (Status) && Gebk != NULL && Gebk->GetKey != NULL) {
+    ZeroMem (KeyBuf, sizeof (KeyBuf));
+    KeySize = sizeof (KeyBuf);
+    Status  = Gebk->GetKey (Gebk, APPLE_SMC_KEY_HBKP, KeyBuf, &KeySize);
+    NonZero = FALSE;
+    if (!EFI_ERROR (Status)) {
+      for (ByteIdx = 0; ByteIdx < KeySize && ByteIdx < sizeof (KeyBuf); ++ByteIdx) {
+        if (KeyBuf[ByteIdx] != 0) {
+          NonZero = TRUE;
+          break;
+        }
+      }
+    }
+    T2SecureZeroMem (KeyBuf, sizeof (KeyBuf));
+
+    T2BufAppendAscii (Report, "GEBK HBKP: ");
+    if (EFI_ERROR (Status)) {
+      T2BufAppendAscii (Report, "status=0x");
+      T2BufAppendHex (Report, (UINT64)Status, 16);
+    } else {
+      T2BufAppendAscii (Report, NonZero ? "present (nonzero, redacted)" : "present (all-zero)");
+    }
+    T2BufAppendChar (Report, '\n');
+  } else {
+    T2BufAppendAscii (Report, "GEBK protocol unavailable\n");
+  }
+
+  SmcIo  = NULL;
+  Status = gBS->LocateProtocol (&mAppleSmcIoProtocolGuid, NULL, (VOID **)&SmcIo);
+  if (EFI_ERROR (Status) || SmcIo == NULL || SmcIo->SmcReadValue == NULL) {
+    T2BufAppendAscii (Report, "AppleSmcIo protocol unavailable\n");
+    T2BufAppendAscii (Summary, "SMC: protocol unavailable\n");
+    return;
+  }
+
+  // Check HBKP presence via SmcIo without logging key bytes.
+  ZeroMem (KeyBuf, sizeof (KeyBuf));
+  Status  = SmcIo->SmcReadValue (SmcIo, APPLE_SMC_KEY_HBKP, (UINT8)sizeof (KeyBuf), KeyBuf);
+  NonZero = FALSE;
+  if (!EFI_ERROR (Status)) {
+    for (ByteIdx = 0; ByteIdx < sizeof (KeyBuf); ++ByteIdx) {
+      if (KeyBuf[ByteIdx] != 0) {
+        NonZero = TRUE;
+        break;
+      }
+    }
+  }
+  T2SecureZeroMem (KeyBuf, sizeof (KeyBuf));
+
+  T2BufAppendAscii (Report, "SMC  HBKP (32B): ");
+  if (EFI_ERROR (Status)) {
+    T2BufAppendAscii (Report, "status=0x");
+    T2BufAppendHex (Report, (UINT64)Status, 16);
+  } else {
+    T2BufAppendAscii (Report, NonZero ? "nonzero (redacted)" : "all-zero");
+  }
+  T2BufAppendChar (Report, '\n');
+
+  T2BufAppendAscii (Summary, "SMC: HBKP=");
+  T2BufAppendAscii (Summary, EFI_ERROR (Status) ? "err" : (NonZero ? "nonzero" : "zero"));
+
+  for (Idx = 0; Idx < sizeof (kSmcKeys) / sizeof (kSmcKeys[0]); ++Idx) {
+    UINT8  Val[4];
+
+    ZeroMem (Val, sizeof (Val));
+    Status = SmcIo->SmcReadValue (SmcIo, kSmcKeys[Idx].Key, kSmcKeys[Idx].Size, Val);
+
+    T2BufAppendAscii (Report, "SMC  ");
+    T2BufAppend4CC (Report, kSmcKeys[Idx].Key);
+    T2BufAppendAscii (Report, " (");
+    T2BufAppendAscii (Report, kSmcKeys[Idx].Desc);
+    T2BufAppendAscii (Report, "): ");
+    if (EFI_ERROR (Status)) {
+      T2BufAppendAscii (Report, "status=0x");
+      T2BufAppendHex (Report, (UINT64)Status, 16);
+    } else {
+      T2BufAppendHexBytes (Report, Val, kSmcKeys[Idx].Size);
+      if (kSmcKeys[Idx].SignedInt8) {
+        T2BufAppendAscii (Report, " (signed=");
+        T2BufAppendSignedInt8 (Report, (INT8)Val[0]);
+        T2BufAppendChar (Report, ')');
+      }
+    }
+    T2BufAppendChar (Report, '\n');
+
+    if (!EFI_ERROR (Status) && (kSmcKeys[Idx].Key == APPLE_SMC_KEY_MSSD
+                                || kSmcKeys[Idx].Key == APPLE_SMC_KEY_MSSP
+                                || kSmcKeys[Idx].Key == APPLE_SMC_KEY_EFBS))
+    {
+      T2BufAppendChar (Summary, ' ');
+      T2BufAppend4CC (Summary, kSmcKeys[Idx].Key);
+      T2BufAppendAscii (Summary, "=0x");
+      T2BufAppendHex (Summary, Val[0], 2);
+      if (kSmcKeys[Idx].SignedInt8) {
+        T2BufAppendChar (Summary, '(');
+        T2BufAppendSignedInt8 (Summary, (INT8)Val[0]);
+        T2BufAppendChar (Summary, ')');
+      }
+    }
+  }
+  T2BufAppendChar (Summary, '\n');
+}
+
+STATIC
+BOOLEAN
+T2ReadPciInfo (
+  IN  EFI_PCI_IO_PROTOCOL  *PciIo,
+  OUT T2_PCI_INFO          *Info
+  )
+{
+  EFI_STATUS  Status;
+  UINT32      IdReg;
+  UINT32      CmdSts;
+  UINT32      ClassRev;
+  UINT32      Subsys;
+  UINT8       CapPtr;
+  UINT64      VisitedMask;
+  UINTN       Hops;
+
+  ZeroMem (Info, sizeof (*Info));
+
+  Status = PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, 0x00, 1, &IdReg);
+  if (EFI_ERROR (Status)) {
+    return FALSE;
+  }
+  Info->VendorId = (UINT16)(IdReg & 0xFFFFU);
+  Info->DeviceId = (UINT16)((IdReg >> 16) & 0xFFFFU);
+
+  if (EFI_ERROR (PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, 0x04, 1, &CmdSts))) {
+    return FALSE;
+  }
+  Info->Command = (UINT16)(CmdSts & 0xFFFFU);
+  Info->Status  = (UINT16)((CmdSts >> 16) & 0xFFFFU);
+
+  if (!EFI_ERROR (PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, 0x08, 1, &ClassRev))) {
+    Info->RevisionId   = (UINT8)(ClassRev & 0xFFU);
+    Info->ClassCode[0] = (UINT8)((ClassRev >> 8) & 0xFFU);
+    Info->ClassCode[1] = (UINT8)((ClassRev >> 16) & 0xFFU);
+    Info->ClassCode[2] = (UINT8)((ClassRev >> 24) & 0xFFU);
+  }
+
+  (VOID)PciIo->Pci.Read (PciIo, EfiPciIoWidthUint8, 0x0E, 1, &Info->HeaderType);
+
+  if ((Info->HeaderType & 0x7FU) == 0) {
+    (VOID)PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, 0x10, 6, Info->Bar);
+    if (!EFI_ERROR (PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, 0x2C, 1, &Subsys))) {
+      Info->SubsysVendor = (UINT16)(Subsys & 0xFFFFU);
+      Info->SubsysId     = (UINT16)((Subsys >> 16) & 0xFFFFU);
+    }
+
+    if ((Info->Status & 0x0010U) != 0) {
+      CapPtr = 0;
+      if (!EFI_ERROR (PciIo->Pci.Read (PciIo, EfiPciIoWidthUint8, 0x34, 1, &CapPtr))) {
+        CapPtr     &= 0xFCU;
+        VisitedMask = 0;
+        for (Hops = 0; Hops < T2_SEP_DIAG_MAX_CAP_HOPS && CapPtr >= 0x40U; ++Hops) {
+          UINT16  CapHdr;
+          UINT8   CapId;
+          UINT8   NextPtr;
+          UINT64  Bit;
+
+          Bit = 1ULL << (CapPtr >> 2);
+          if ((VisitedMask & Bit) != 0) {
+            break;
+          }
+          VisitedMask |= Bit;
+
+          CapHdr = 0;
+          if (EFI_ERROR (PciIo->Pci.Read (PciIo, EfiPciIoWidthUint16, CapPtr, 1, &CapHdr))) {
+            break;
+          }
+          CapId   = (UINT8)(CapHdr & 0xFFU);
+          NextPtr = (UINT8)((CapHdr >> 8) & 0xFCU);
+
+          if (CapId == 0x01U && Info->PmCapOff == 0 && (UINTN)CapPtr + 0x06U <= 0x100U) {
+            Info->PmCapOff = CapPtr;
+            (VOID)PciIo->Pci.Read (PciIo, EfiPciIoWidthUint16, (UINT32)CapPtr + 0x04U, 1, &Info->PmCsr);
+          } else if (CapId == 0x10U && Info->PcieCapOff == 0 && (UINTN)CapPtr + 0x14U <= 0x100U) {
+            Info->PcieCapOff = CapPtr;
+            (VOID)PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, (UINT32)CapPtr + 0x04U, 1, &Info->PcieDevCap);
+            (VOID)PciIo->Pci.Read (PciIo, EfiPciIoWidthUint16, (UINT32)CapPtr + 0x08U, 1, &Info->PcieDevCtl);
+            (VOID)PciIo->Pci.Read (PciIo, EfiPciIoWidthUint16, (UINT32)CapPtr + 0x0AU, 1, &Info->PcieDevSts);
+            (VOID)PciIo->Pci.Read (PciIo, EfiPciIoWidthUint16, (UINT32)CapPtr + 0x12U, 1, &Info->PcieLinkSts);
+          }
+
+          CapPtr = NextPtr;
+        }
+      }
+    }
+  }
+
+  return TRUE;
+}
+
+STATIC
+BOOLEAN
+T2SepBar4Accessible (
+  IN CONST T2_PCI_INFO  *Info
+  )
+{
+  UINT32   Bar4Low;
+  BOOLEAN  Is64Bit;
+
+  if ((Info->Command & 0x0002U) == 0) {
+    return FALSE;
+  }
+
+  Bar4Low = Info->Bar[APPLE_T2_SEPM_BAR_INDEX];
+  if ((Bar4Low & 0x00000001U) != 0) {
+    // I/O space BAR, unexpected for SEPM MMIO.
+    return FALSE;
+  }
+
+  Is64Bit = ((Bar4Low & 0x00000006U) == 0x00000004U);
+  if ((Bar4Low & ~0x0000000FU) != 0) {
+    return TRUE;
+  }
+  return Is64Bit && Info->Bar[APPLE_T2_SEPM_BAR_INDEX + 1] != 0;
+}
+
+STATIC
+VOID
+T2ReadSepmBar4 (
+  IN  EFI_PCI_IO_PROTOCOL  *PciIo,
+  IN  CONST T2_PCI_INFO    *Info,
+  OUT T2_SEPM_BAR4_STATE   *State
+  )
+{
+  EFI_STATUS  S1;
+  EFI_STATUS  S2;
+  EFI_STATUS  S3;
+
+  ZeroMem (State, sizeof (*State));
+
+  if (PciIo == NULL || PciIo->Mem.Read == NULL || !T2SepBar4Accessible (Info)) {
+    return;
+  }
+
+  S1 = PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_INBOX_CTRL, 1, &State->InboxCtrl);
+  S2 = PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_OUTBOX_CTRL, 1, &State->OutboxCtrl);
+  S3 = PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_STATUS, 1, &State->Status);
+  (VOID)PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_INT_DISABLE, 1, &State->IntDisable);
+  (VOID)PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_INT_ENABLE, 1, &State->IntEnable);
+  (VOID)PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_AKF_CTRL0, 1, &State->AkfCtrl0);
+  (VOID)PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_AKF_CTRL1, 1, &State->AkfCtrl1);
+
+  if (EFI_ERROR (S1) || EFI_ERROR (S2) || EFI_ERROR (S3)) {
+    return;
+  }
+
+  State->Valid = TRUE;
+  if (State->InboxCtrl == 0xFFFFFFFFU
+      && State->OutboxCtrl == 0xFFFFFFFFU
+      && State->Status == 0xFFFFFFFFU)
+  {
+    State->AllOnes = TRUE;
+  }
+}
+
+STATIC
+VOID
+T2LogSepmBar4 (
+  IN OUT T2_REPORT_BUF             *Buf,
+  IN     CONST CHAR8               *Label,
+  IN     CONST T2_SEPM_BAR4_STATE  *State
+  )
+{
+  T2BufAppendAscii (Buf, "  SEPM BAR4 (");
+  T2BufAppendAscii (Buf, Label);
+  T2BufAppendAscii (Buf, "): ");
+
+  if (!State->Valid) {
+    T2BufAppendAscii (Buf, "unavailable (MSE off or BAR4 unassigned)\n");
+    return;
+  }
+
+  if (State->AllOnes) {
+    T2BufAppendAscii (Buf, "ALL_ONES (0xFFFFFFFF - endpoint in D3 or link down)\n");
+    return;
+  }
+
+  T2BufAppendAscii (Buf, "INBOX_CTRL=0x");
+  T2BufAppendHex (Buf, State->InboxCtrl, 8);
+  T2BufAppendAscii (Buf, ((State->InboxCtrl & APPLE_T2_SEPM_INBOX_EMPTY_BIT) != 0) ? "(empty)" : "(PENDING)");
+  T2BufAppendAscii (Buf, " OUTBOX_CTRL=0x");
+  T2BufAppendHex (Buf, State->OutboxCtrl, 8);
+  T2BufAppendAscii (Buf, ((State->OutboxCtrl & APPLE_T2_SEPM_OUTBOX_FULL_BIT) != 0) ? "(FULL)" : "(ready)");
+  T2BufAppendAscii (Buf, " STATUS=0x");
+  T2BufAppendHex (Buf, State->Status, 8);
+  T2BufAppendAscii (Buf, " INT_DIS=0x");
+  T2BufAppendHex (Buf, State->IntDisable, 8);
+  T2BufAppendAscii (Buf, " INT_EN=0x");
+  T2BufAppendHex (Buf, State->IntEnable, 8);
+  T2BufAppendAscii (Buf, " AKF0=0x");
+  T2BufAppendHex (Buf, State->AkfCtrl0, 8);
+  T2BufAppendAscii (Buf, " AKF1=0x");
+  T2BufAppendHex (Buf, State->AkfCtrl1, 8);
+  T2BufAppendChar (Buf, '\n');
+}
+
+STATIC
+UINTN
+T2DrainSepmInbox (
+  IN     EFI_PCI_IO_PROTOCOL  *PciIo,
+  IN OUT T2_REPORT_BUF        *Report
+  )
+{
+  UINTN       Drained;
+  EFI_STATUS  Status;
+  UINT32      InboxCtrl;
+  UINT32      Words[4];
+
+  Drained = 0;
+  while (Drained < T2_SEP_DIAG_MAX_DRAIN_MSGS) {
+    InboxCtrl = 0;
+    Status    = PciIo->Mem.Read (
+                             PciIo,
+                             EfiPciIoWidthUint32,
+                             APPLE_T2_SEPM_BAR_INDEX,
+                             APPLE_T2_SEPM_REG_INBOX_CTRL,
+                             1,
+                             &InboxCtrl
+                             );
+    if (EFI_ERROR (Status)
+        || InboxCtrl == 0xFFFFFFFFU
+        || (InboxCtrl & APPLE_T2_SEPM_INBOX_EMPTY_BIT) != 0)
+    {
+      break;
+    }
+
+    ZeroMem (Words, sizeof (Words));
+    (VOID)PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_INBOX_MSG0, 1, &Words[0]);
+    (VOID)PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_INBOX_MSG1, 1, &Words[1]);
+    (VOID)PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_INBOX_MSG2, 1, &Words[2]);
+    (VOID)PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_INBOX_MSG3, 1, &Words[3]);
+
+    ++Drained;
+    T2BufAppendAscii (Report, "  [drain #");
+    T2BufAppendDec (Report, Drained);
+    T2BufAppendAscii (Report, "] 0x");
+    T2BufAppendHex (Report, Words[0], 8);
+    T2BufAppendAscii (Report, " 0x");
+    T2BufAppendHex (Report, Words[1], 8);
+    T2BufAppendAscii (Report, " 0x");
+    T2BufAppendHex (Report, Words[2], 8);
+    T2BufAppendAscii (Report, " 0x");
+    T2BufAppendHex (Report, Words[3], 8);
+    T2BufAppendChar (Report, '\n');
+  }
+
+  return Drained;
+}
+
+STATIC
+VOID
+T2RunFlrOnSepm (
+  IN     EFI_PCI_IO_PROTOCOL  *PciIo,
+  IN     CONST T2_PCI_INFO    *BeforeInfo,
+  IN OUT T2_REPORT_BUF        *Report,
+  IN OUT T2_REPORT_BUF        *Summary
+  )
+{
+  UINT16      SavedCmd;
+  UINT32      CurBar[6];
+  UINT16      DevCtl;
+  UINT16      VendorId;
+  UINT16      CurCmd;
+  UINTN       BarIdx;
+  UINTN       Poll;
+  EFI_STATUS  Status;
+
+  if (BeforeInfo->PcieCapOff == 0 || (BeforeInfo->PcieDevCap & (1U << 28)) == 0) {
+    T2BufAppendAscii (Report, "  [--flr-sep] Skipped: device does not advertise PCIe FLR capability\n");
+    T2BufAppendAscii (Summary, "Action --flr-sep: unsupported by PCIe DevCap\n");
+    return;
+  }
+
+  if (PciIo->Pci.Write == NULL) {
+    T2BufAppendAscii (Report, "  [--flr-sep] Skipped: PciIo->Pci.Write unavailable\n");
+    return;
+  }
+
+  SavedCmd = BeforeInfo->Command;
+
+  DevCtl = (UINT16)(BeforeInfo->PcieDevCtl | 0x8000U);
+  Status = PciIo->Pci.Write (
+                        PciIo,
+                        EfiPciIoWidthUint16,
+                        (UINT32)BeforeInfo->PcieCapOff + 0x08U,
+                        1,
+                        &DevCtl
+                        );
+  if (EFI_ERROR (Status)) {
+    T2BufAppendAscii (Report, "  [--flr-sep] Failed to write DevCtl FLR bit: status=0x");
+    T2BufAppendHex (Report, (UINT64)Status, 16);
+    T2BufAppendChar (Report, '\n');
+    return;
+  }
+
+  if (gBS->Stall != NULL) {
+    gBS->Stall (150000U);
+  }
+
+  VendorId = 0xFFFFU;
+  for (Poll = 0; Poll < 10U; ++Poll) {
+    if (!EFI_ERROR (PciIo->Pci.Read (PciIo, EfiPciIoWidthUint16, 0x00, 1, &VendorId))
+        && VendorId == APPLE_PCI_VENDOR_ID)
+    {
+      break;
+    }
+    if (gBS->Stall != NULL) {
+      gBS->Stall (50000U);
+    }
+  }
+
+  if (VendorId != APPLE_PCI_VENDOR_ID) {
+    T2BufAppendAscii (Report, "  [--flr-sep] WARNING: VendorID=0x");
+    T2BufAppendHex (Report, VendorId, 4);
+    T2BufAppendAscii (Report, " after FLR; skipping BAR restore\n");
+    T2BufAppendAscii (Summary, "Action --flr-sep: WARNING endpoint did not return 0x106B\n");
+    return;
+  }
+
+  ZeroMem (CurBar, sizeof (CurBar));
+  CurCmd = 0;
+  (VOID)PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, 0x10, 6, CurBar);
+  (VOID)PciIo->Pci.Read (PciIo, EfiPciIoWidthUint16, 0x04, 1, &CurCmd);
+
+  // Restore any BAR cleared by FLR (handling both 32-bit and 64-bit memory BARs).
+  for (BarIdx = 0; BarIdx < 6U; ++BarIdx) {
+    UINT32   SavedLow  = BeforeInfo->Bar[BarIdx];
+    BOOLEAN  IsMemBar  = ((SavedLow & 0x00000001U) == 0);
+    BOOLEAN  Is64Bit   = IsMemBar && ((SavedLow & 0x00000006U) == 0x00000004U) && (BarIdx + 1U < 6U);
+
+    if (Is64Bit) {
+      UINT64  SavedAddr = ((UINT64)BeforeInfo->Bar[BarIdx + 1U] << 32) | (UINT64)(SavedLow & ~0x0000000FU);
+      UINT64  CurAddr   = ((UINT64)CurBar[BarIdx + 1U] << 32) | (UINT64)(CurBar[BarIdx] & ~0x0000000FU);
+      if (SavedAddr != 0 && CurAddr != SavedAddr) {
+        UINT32  LowVal  = BeforeInfo->Bar[BarIdx];
+        UINT32  HighVal = BeforeInfo->Bar[BarIdx + 1U];
+        (VOID)PciIo->Pci.Write (PciIo, EfiPciIoWidthUint32, (UINT32)(0x10U + BarIdx * 4U), 1, &LowVal);
+        (VOID)PciIo->Pci.Write (PciIo, EfiPciIoWidthUint32, (UINT32)(0x10U + (BarIdx + 1U) * 4U), 1, &HighVal);
+      }
+      ++BarIdx;
+    } else {
+      UINT32  Mask = IsMemBar ? ~0x0000000FU : ~0x00000003U;
+      if ((SavedLow & Mask) != 0 && (CurBar[BarIdx] & Mask) != (SavedLow & Mask)) {
+        UINT32  LowVal = SavedLow;
+        (VOID)PciIo->Pci.Write (PciIo, EfiPciIoWidthUint32, (UINT32)(0x10U + BarIdx * 4U), 1, &LowVal);
+      }
+    }
+  }
+
+  if ((CurCmd & 0x0006U) != (SavedCmd & 0x0006U)) {
+    (VOID)PciIo->Pci.Write (PciIo, EfiPciIoWidthUint16, 0x04, 1, &SavedCmd);
+  }
+
+  if (gBS->Stall != NULL) {
+    gBS->Stall (10000U);
+  }
+
+  T2BufAppendAscii (Report, "  [--flr-sep] Issued PCIe FLR (VendorID recovered, BARs/Cmd verified)\n");
+  T2BufAppendAscii (Summary, "Action --flr-sep: completed\n");
+}
+
+STATIC
+VOID
+T2RunExperimentalSepActions (
+  IN     EFI_PCI_IO_PROTOCOL       *PciIo,
+  IN     CONST T2_PCI_INFO         *InitialInfo,
+  IN     CONST T2_SEPM_BAR4_STATE  *InitialBar4,
+  IN     UINT32                    ActionMask,
+  IN OUT T2_REPORT_BUF             *Report,
+  IN OUT T2_REPORT_BUF             *Summary
+  )
+{
+  T2_PCI_INFO         CurInfo;
+  T2_SEPM_BAR4_STATE  CurBar4;
+  UINTN               Drained;
+  UINT32              Val;
+
+  if (ActionMask == 0) {
+    return;
+  }
+
+  T2BufAppendAscii (Report, "  [EXPERIMENTAL SEP ACTIONS]\n");
+  CurInfo = *InitialInfo;
+  CurBar4 = *InitialBar4;
+
+  if ((ActionMask & T2_SEP_ACTION_FLR) != 0) {
+    T2RunFlrOnSepm (PciIo, &CurInfo, Report, Summary);
+    if (T2ReadPciInfo (PciIo, &CurInfo)) {
+      T2ReadSepmBar4 (PciIo, &CurInfo, &CurBar4);
+      T2LogSepmBar4 (Report, "after-flr", &CurBar4);
+    }
+  }
+
+  if ((ActionMask & T2_SEP_ACTION_REARM) != 0) {
+    if (!CurBar4.Valid || CurBar4.AllOnes || PciIo->Mem.Write == NULL) {
+      T2BufAppendAscii (Report, "  [--rearm-sep] Skipped: BAR4 MMIO unavailable or ALL_ONES\n");
+      T2BufAppendAscii (Summary, "Action --rearm-sep: skipped (BAR4 unavailable)\n");
+    } else {
+      Val = APPLE_T2_SEPM_INT_MASK;
+      (VOID)PciIo->Mem.Write (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_INT_DISABLE, 1, &Val);
+      Drained = T2DrainSepmInbox (PciIo, Report);
+      Val     = 0U;
+      (VOID)PciIo->Mem.Write (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_AKF_CTRL0, 1, &Val);
+      Val     = 1U;
+      (VOID)PciIo->Mem.Write (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_AKF_CTRL1, 1, &Val);
+      Val     = APPLE_T2_SEPM_INT_MASK;
+      (VOID)PciIo->Mem.Write (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_INT_ENABLE, 1, &Val);
+      if (gBS->Stall != NULL) {
+        gBS->Stall (50000U);
+      }
+
+      T2BufAppendAscii (Report, "  [--rearm-sep] Wrote INT_DISABLE=5, drained ");
+      T2BufAppendDec (Report, Drained);
+      T2BufAppendAscii (Report, " msg(s), wrote AKF0=0, AKF1=1, INT_ENABLE=5\n");
+
+      T2BufAppendAscii (Summary, "Action --rearm-sep: drained=");
+      T2BufAppendDec (Summary, Drained);
+      T2BufAppendChar (Summary, '\n');
+    }
+  } else if ((ActionMask & T2_SEP_ACTION_DRAIN) != 0) {
+    if (!CurBar4.Valid || CurBar4.AllOnes) {
+      T2BufAppendAscii (Report, "  [--drain-sep] Skipped: BAR4 MMIO unavailable or ALL_ONES\n");
+      T2BufAppendAscii (Summary, "Action --drain-sep: skipped (BAR4 unavailable)\n");
+    } else {
+      Drained = T2DrainSepmInbox (PciIo, Report);
+      T2BufAppendAscii (Report, "  [--drain-sep] Drained ");
+      T2BufAppendDec (Report, Drained);
+      T2BufAppendAscii (Report, " unread inbox message(s)\n");
+
+      T2BufAppendAscii (Summary, "Action --drain-sep: drained=");
+      T2BufAppendDec (Summary, Drained);
+      T2BufAppendChar (Summary, '\n');
+    }
+  }
+
+  if (T2ReadPciInfo (PciIo, &CurInfo)) {
+    T2ReadSepmBar4 (PciIo, &CurInfo, &CurBar4);
+    T2LogSepmBar4 (Report, "AFTER", &CurBar4);
+    T2LogSepmBar4 (Summary, "AFTER", &CurBar4);
+  }
+}
+
+STATIC
+VOID
+T2DumpApplePciAndSepm (
+  IN     UINT32         ActionMask,
+  IN OUT T2_REPORT_BUF  *Report,
+  IN OUT T2_REPORT_BUF  *Summary
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       HandleCount;
+  EFI_HANDLE  *Handles;
+  UINTN       Idx;
+  UINTN       AppleCount;
+  BOOLEAN     FoundSepm;
+
+  T2BufAppendAscii (Report, "\n[APPLE PCIe DEVICES (Vendor 0x106B)]\n");
+
+  if (gBS->LocateHandleBuffer == NULL || gBS->FreePool == NULL) {
+    T2BufAppendAscii (Report, "LocateHandleBuffer unavailable\n");
+    return;
+  }
+
+  HandleCount = 0;
+  Handles     = NULL;
+  Status      = gBS->LocateHandleBuffer (
+                       ByProtocol,
+                       &gEfiPciIoProtocolGuid,
+                       NULL,
+                       &HandleCount,
+                       &Handles
+                       );
+  if (EFI_ERROR (Status) || Handles == NULL) {
+    T2BufAppendAscii (Report, "No EFI_PCI_IO_PROTOCOL handles found: status=0x");
+    T2BufAppendHex (Report, (UINT64)Status, 16);
+    T2BufAppendChar (Report, '\n');
+    return;
+  }
+
+  AppleCount = 0;
+  FoundSepm  = FALSE;
+
+  for (Idx = 0; Idx < HandleCount; ++Idx) {
+    EFI_PCI_IO_PROTOCOL  *PciIo;
+    T2_PCI_INFO          Info;
+    UINTN                Seg;
+    UINTN                Bus;
+    UINTN                Dev;
+    UINTN                Func;
+    UINTN                BarIdx;
+
+    PciIo  = NULL;
+    Status = gBS->HandleProtocol (Handles[Idx], &gEfiPciIoProtocolGuid, (VOID **)&PciIo);
+    if (EFI_ERROR (Status) || PciIo == NULL || PciIo->Pci.Read == NULL) {
+      continue;
+    }
+
+    if (!T2ReadPciInfo (PciIo, &Info) || Info.VendorId != APPLE_PCI_VENDOR_ID) {
+      continue;
+    }
+
+    ++AppleCount;
+    Seg  = 0;
+    Bus  = 0;
+    Dev  = 0;
+    Func = 0;
+    if (PciIo->GetLocation != NULL) {
+      (VOID)PciIo->GetLocation (PciIo, &Seg, &Bus, &Dev, &Func);
+    }
+
+    T2BufAppendAscii (Report, "PCI ");
+    T2BufAppendHex (Report, Seg, 4);
+    T2BufAppendChar (Report, ':');
+    T2BufAppendHex (Report, Bus, 2);
+    T2BufAppendChar (Report, ':');
+    T2BufAppendHex (Report, Dev, 2);
+    T2BufAppendChar (Report, '.');
+    T2BufAppendHex (Report, Func, 1);
+    T2BufAppendAscii (Report, " [106B:");
+    T2BufAppendHex (Report, Info.DeviceId, 4);
+    T2BufAppendAscii (Report, "] ");
+    T2BufAppendAscii (Report, T2ApplePciDeviceLabel (Info.DeviceId));
+    T2BufAppendAscii (Report, " rev=0x");
+    T2BufAppendHex (Report, Info.RevisionId, 2);
+    T2BufAppendAscii (Report, " class=0x");
+    T2BufAppendHex (Report, Info.ClassCode[2], 2);
+    T2BufAppendHex (Report, Info.ClassCode[1], 2);
+    T2BufAppendHex (Report, Info.ClassCode[0], 2);
+    T2BufAppendAscii (Report, " cmd=0x");
+    T2BufAppendHex (Report, Info.Command, 4);
+    T2BufAppendAscii (Report, " sts=0x");
+    T2BufAppendHex (Report, Info.Status, 4);
+    T2BufAppendAscii (Report, " subsys=");
+    T2BufAppendHex (Report, Info.SubsysVendor, 4);
+    T2BufAppendChar (Report, ':');
+    T2BufAppendHex (Report, Info.SubsysId, 4);
+    T2BufAppendChar (Report, '\n');
+
+    T2BufAppendAscii (Report, "  BARs:");
+    for (BarIdx = 0; BarIdx < 6U; ++BarIdx) {
+      T2BufAppendAscii (Report, " [");
+      T2BufAppendDec (Report, BarIdx);
+      T2BufAppendAscii (Report, "]=0x");
+      T2BufAppendHex (Report, Info.Bar[BarIdx], 8);
+    }
+    T2BufAppendChar (Report, '\n');
+
+    if (Info.PmCapOff != 0 || Info.PcieCapOff != 0) {
+      T2BufAppendAscii (Report, "  Caps:");
+      if (Info.PmCapOff != 0) {
+        T2BufAppendAscii (Report, " PM@0x");
+        T2BufAppendHex (Report, Info.PmCapOff, 2);
+        T2BufAppendAscii (Report, "(D");
+        T2BufAppendDec (Report, (UINT64)(Info.PmCsr & 0x3U));
+        T2BufAppendAscii (Report, ",PMCSR=0x");
+        T2BufAppendHex (Report, Info.PmCsr, 4);
+        T2BufAppendChar (Report, ')');
+      }
+      if (Info.PcieCapOff != 0) {
+        T2BufAppendAscii (Report, " PCIe@0x");
+        T2BufAppendHex (Report, Info.PcieCapOff, 2);
+        T2BufAppendAscii (Report, "(DevCap=0x");
+        T2BufAppendHex (Report, Info.PcieDevCap, 8);
+        T2BufAppendAscii (Report, ",FLR=");
+        T2BufAppendAscii (Report, ((Info.PcieDevCap & (1U << 28)) != 0) ? "yes" : "no");
+        T2BufAppendAscii (Report, ",DevCtl=0x");
+        T2BufAppendHex (Report, Info.PcieDevCtl, 4);
+        T2BufAppendAscii (Report, ",DevSts=0x");
+        T2BufAppendHex (Report, Info.PcieDevSts, 4);
+        T2BufAppendAscii (Report, ",LinkSts=0x");
+        T2BufAppendHex (Report, Info.PcieLinkSts, 4);
+        T2BufAppendChar (Report, ')');
+      }
+      T2BufAppendChar (Report, '\n');
+    }
+
+    if (Info.DeviceId == APPLE_T2_PCI_DEVICE_SEPM) {
+      T2_SEPM_BAR4_STATE  Bar4State;
+
+      FoundSepm = TRUE;
+      T2ReadSepmBar4 (PciIo, &Info, &Bar4State);
+      T2LogSepmBar4 (Report, "BEFORE", &Bar4State);
+
+      T2BufAppendAscii (Summary, "PCI SEPM 106B:1802 at ");
+      T2BufAppendHex (Summary, Bus, 2);
+      T2BufAppendChar (Summary, ':');
+      T2BufAppendHex (Summary, Dev, 2);
+      T2BufAppendChar (Summary, '.');
+      T2BufAppendHex (Summary, Func, 1);
+      T2BufAppendAscii (Summary, " cmd=0x");
+      T2BufAppendHex (Summary, Info.Command, 4);
+      if (Info.PmCapOff != 0) {
+        T2BufAppendAscii (Summary, " PM=D");
+        T2BufAppendDec (Summary, (UINT64)(Info.PmCsr & 0x3U));
+      }
+      T2BufAppendChar (Summary, '\n');
+      T2LogSepmBar4 (Summary, "BEFORE", &Bar4State);
+
+      if (ActionMask != 0) {
+        T2RunExperimentalSepActions (PciIo, &Info, &Bar4State, ActionMask, Report, Summary);
+      }
+    }
+  }
+
+  gBS->FreePool (Handles);
+
+  if (AppleCount == 0) {
+    T2BufAppendAscii (Report, "No Apple (0x106B) PCIe devices found\n");
+    T2BufAppendAscii (Summary, "PCI: no 106B:* devices found\n");
+  } else if (!FoundSepm) {
+    T2BufAppendAscii (Report, "WARNING: T2 SEPM (106B:1802) not enumerated on PCIe bus\n");
+    T2BufAppendAscii (Summary, "PCI: WARNING 106B:1802 (SEPM) not found\n");
+  }
+}
+
+STATIC
+BOOLEAN
+T2IsPrintableAsciiPayload (
+  IN CONST UINT8  *Data,
+  IN UINTN        Size
+  )
+{
+  UINTN  EffectiveLen;
+  UINTN  Index;
+
+  if (Size == 0) {
+    return FALSE;
+  }
+
+  EffectiveLen = Size;
+  if (Data[EffectiveLen - 1] == 0) {
+    --EffectiveLen;
+  }
+  if (EffectiveLen == 0) {
+    return FALSE;
+  }
+
+  for (Index = 0; Index < EffectiveLen; ++Index) {
+    if (Data[Index] < 0x20U || Data[Index] > 0x7EU) {
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+STATIC
+VOID
+T2DumpNvramAllGuids (
+  IN OUT T2_REPORT_BUF  *Report,
+  IN OUT T2_REPORT_BUF  *Summary
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       NameCap;
+  CHAR16      *NameBuf;
+  UINTN       DataCap;
+  UINT8       *DataBuf;
+  EFI_GUID    Guid;
+  UINTN       TotalVars;
+  UINTN       RedactedVars;
+
+  T2BufAppendAscii (Report, "\n[UEFI NVRAM (ALL GUIDS, SENSITIVE VALUES REDACTED)]\n");
+
+  if (gRT == NULL
+      || gRT->GetNextVariableName == NULL
+      || gRT->GetVariable == NULL
+      || gBS->AllocatePool == NULL
+      || gBS->FreePool == NULL)
+  {
+    T2BufAppendAscii (Report, "Runtime NVRAM services unavailable\n");
+    return;
+  }
+
+  NameCap = 512U;
+  DataCap = 4096U;
+  NameBuf = NULL;
+  DataBuf = NULL;
+
+  if (EFI_ERROR (gBS->AllocatePool (EfiBootServicesData, NameCap, (VOID **)&NameBuf))
+      || NameBuf == NULL)
+  {
+    T2BufAppendAscii (Report, "Out of memory allocating NVRAM name buffer\n");
+    return;
+  }
+  if (EFI_ERROR (gBS->AllocatePool (EfiBootServicesData, DataCap, (VOID **)&DataBuf))
+      || DataBuf == NULL)
+  {
+    gBS->FreePool (NameBuf);
+    T2BufAppendAscii (Report, "Out of memory allocating NVRAM data buffer\n");
+    return;
+  }
+
+  ZeroMem (NameBuf, NameCap);
+  ZeroMem (&Guid, sizeof (Guid));
+  TotalVars    = 0;
+  RedactedVars = 0;
+
+  while (TotalVars < T2_SEP_DIAG_MAX_NVRAM_VARS) {
+    UINTN   NameSize;
+    UINTN   DataSize;
+    UINT32  Attrs;
+
+    NameSize = NameCap;
+    Status   = gRT->GetNextVariableName (&NameSize, NameBuf, &Guid);
+    if (Status == EFI_BUFFER_TOO_SMALL) {
+      CHAR16  *NewNameBuf;
+      UINTN   NewCap;
+
+      if (NameSize <= NameCap || NameSize > 8192U) {
+        T2BufAppendAscii (Report, "NVRAM enumeration stopped: unreasonable name size\n");
+        break;
+      }
+      NewCap     = (NameSize + 1U) & ~(UINTN)1U;
+      NewNameBuf = NULL;
+      if (EFI_ERROR (gBS->AllocatePool (EfiBootServicesData, NewCap, (VOID **)&NewNameBuf))
+          || NewNameBuf == NULL)
+      {
+        T2BufAppendAscii (Report, "NVRAM enumeration stopped: out of memory\n");
+        break;
+      }
+      ZeroMem (NewNameBuf, NewCap);
+      CopyMem (NewNameBuf, NameBuf, NameCap);
+      gBS->FreePool (NameBuf);
+      NameBuf  = NewNameBuf;
+      NameCap  = NewCap;
+      NameSize = NameCap;
+      Status   = gRT->GetNextVariableName (&NameSize, NameBuf, &Guid);
+    }
+
+    if (Status == EFI_NOT_FOUND) {
+      break;
+    }
+    if (EFI_ERROR (Status)) {
+      T2BufAppendAscii (Report, "GetNextVariableName stopped: status=0x");
+      T2BufAppendHex (Report, (UINT64)Status, 16);
+      T2BufAppendChar (Report, '\n');
+      break;
+    }
+
+    // Defensive NUL termination in case firmware omitted it.
+    NameBuf[(NameCap / sizeof (CHAR16)) - 1U] = L'\0';
+    ++TotalVars;
+
+    {
+      CONST CHAR8  *Label;
+      BOOLEAN      ShouldRedact;
+
+      ShouldRedact = T2SepDiagShouldRedactVar (NameBuf);
+      Attrs        = 0;
+
+      if (ShouldRedact) {
+        // Probe length and attributes without copying sensitive payload bytes into RAM.
+        DataSize = 0;
+        Status   = gRT->GetVariable (NameBuf, &Guid, &Attrs, &DataSize, NULL);
+        if (Status == EFI_BUFFER_TOO_SMALL) {
+          Status = EFI_SUCCESS;
+        }
+      } else {
+        DataSize = DataCap;
+        Status   = gRT->GetVariable (NameBuf, &Guid, &Attrs, &DataSize, DataBuf);
+        if (Status == EFI_BUFFER_TOO_SMALL && DataSize <= 65536U) {
+          UINT8  *NewDataBuf;
+
+          NewDataBuf = NULL;
+          if (!EFI_ERROR (gBS->AllocatePool (EfiBootServicesData, DataSize, (VOID **)&NewDataBuf))
+              && NewDataBuf != NULL)
+          {
+            T2SecureZeroMem (DataBuf, DataCap);
+            gBS->FreePool (DataBuf);
+            DataBuf = NewDataBuf;
+            DataCap = DataSize;
+            Status  = gRT->GetVariable (NameBuf, &Guid, &Attrs, &DataSize, DataBuf);
+          }
+        }
+      }
+
+      T2BufAppendGuid (Report, &Guid);
+      Label = T2GuidLabel (&Guid);
+      if (Label != NULL) {
+        T2BufAppendAscii (Report, " (");
+        T2BufAppendAscii (Report, Label);
+        T2BufAppendChar (Report, ')');
+      }
+      T2BufAppendChar (Report, ':');
+      T2BufAppendChar16AsAscii (Report, NameBuf);
+      T2BufAppendAscii (Report, " [attr=0x");
+      T2BufAppendHex (Report, Attrs, 2);
+      T2BufAppendAscii (Report, " len=");
+      T2BufAppendDec (Report, DataSize);
+      T2BufAppendAscii (Report, "] = ");
+
+      if (ShouldRedact) {
+        ++RedactedVars;
+        if (EFI_ERROR (Status)) {
+          T2BufAppendAscii (Report, "[REDACTED, status=0x");
+          T2BufAppendHex (Report, (UINT64)Status, 16);
+          T2BufAppendAscii (Report, "]\n");
+        } else {
+          T2BufAppendAscii (Report, "[REDACTED ");
+          T2BufAppendDec (Report, DataSize);
+          T2BufAppendAscii (Report, " bytes]\n");
+        }
+      } else if (Status == EFI_BUFFER_TOO_SMALL) {
+        T2BufAppendAscii (Report, "[skipped >64KB]\n");
+      } else if (EFI_ERROR (Status)) {
+        T2BufAppendAscii (Report, "[GetVariable status=0x");
+        T2BufAppendHex (Report, (UINT64)Status, 16);
+        T2BufAppendAscii (Report, "]\n");
+      } else {
+        UINTN  ShowLen = (DataSize > 64U) ? 64U : DataSize;
+        T2BufAppendHexBytes (Report, DataBuf, ShowLen);
+        if (DataSize > ShowLen) {
+          T2BufAppendAscii (Report, " ...");
+        }
+        if (DataSize <= 128U && T2IsPrintableAsciiPayload (DataBuf, DataSize)) {
+          UINTN  AsciiLen = (DataBuf[DataSize - 1] == 0) ? (DataSize - 1U) : DataSize;
+          UINTN  CharIdx;
+          T2BufAppendAscii (Report, " \"");
+          for (CharIdx = 0; CharIdx < AsciiLen; ++CharIdx) {
+            T2BufAppendChar (Report, (CHAR8)DataBuf[CharIdx]);
+          }
+          T2BufAppendChar (Report, '"');
+        }
+        T2BufAppendChar (Report, '\n');
+      }
+    }
+  }
+
+  T2SecureZeroMem (DataBuf, DataCap);
+  gBS->FreePool (NameBuf);
+  gBS->FreePool (DataBuf);
+
+  T2BufAppendAscii (Summary, "NVRAM: ");
+  T2BufAppendDec (Summary, TotalVars);
+  T2BufAppendAscii (Summary, " vars scanned (");
+  T2BufAppendDec (Summary, RedactedVars);
+  T2BufAppendAscii (Summary, " redacted)\n");
+}
+
+STATIC
+VOID
+T2FormatTwoDigits16 (
+  OUT CHAR16  *Dest,
+  IN  UINTN   Value
+  )
+{
+  Dest[0] = (CHAR16)(L'0' + ((Value / 10U) % 10U));
+  Dest[1] = (CHAR16)(L'0' + (Value % 10U));
+}
+
+STATIC
+VOID
+T2BuildReportFilename (
+  OUT CHAR16  *FileName,
+  IN  UINTN   MaxChars
+  )
+{
+  STATIC CONST CHAR16  kFallback[] = L"T2SepDiag.txt";
+  EFI_TIME             Now;
+  EFI_STATUS           Status;
+  UINTN                Idx;
+
+  if (MaxChars < 32U) {
+    if (MaxChars > 0) {
+      FileName[0] = L'\0';
+    }
+    return;
+  }
+
+  ZeroMem (&Now, sizeof (Now));
+  Status = EFI_UNSUPPORTED;
+  if (gRT != NULL && gRT->GetTime != NULL) {
+    Status = gRT->GetTime (&Now, NULL);
+  }
+
+  if (!EFI_ERROR (Status)
+      && Now.Year >= 2000U && Now.Year <= 2099U
+      && Now.Month >= 1U && Now.Month <= 12U
+      && Now.Day >= 1U && Now.Day <= 31U
+      && Now.Hour <= 23U && Now.Minute <= 59U && Now.Second <= 59U)
+  {
+    // "T2SepDiag-YYYYMMDD-HHMMSS.txt" (29 chars + NUL)
+    STATIC CONST CHAR16  kPrefix[] = L"T2SepDiag-";
+    STATIC CONST CHAR16  kSuffix[] = L".txt";
+    UINTN                Pos       = 0;
+
+    for (Idx = 0; kPrefix[Idx] != L'\0'; ++Idx) {
+      FileName[Pos++] = kPrefix[Idx];
+    }
+    FileName[Pos++] = (CHAR16)(L'0' + ((Now.Year / 1000U) % 10U));
+    FileName[Pos++] = (CHAR16)(L'0' + ((Now.Year / 100U) % 10U));
+    FileName[Pos++] = (CHAR16)(L'0' + ((Now.Year / 10U) % 10U));
+    FileName[Pos++] = (CHAR16)(L'0' + (Now.Year % 10U));
+    T2FormatTwoDigits16 (&FileName[Pos], Now.Month);
+    Pos += 2;
+    T2FormatTwoDigits16 (&FileName[Pos], Now.Day);
+    Pos += 2;
+    FileName[Pos++] = L'-';
+    T2FormatTwoDigits16 (&FileName[Pos], Now.Hour);
+    Pos += 2;
+    T2FormatTwoDigits16 (&FileName[Pos], Now.Minute);
+    Pos += 2;
+    T2FormatTwoDigits16 (&FileName[Pos], Now.Second);
+    Pos += 2;
+    for (Idx = 0; kSuffix[Idx] != L'\0'; ++Idx) {
+      FileName[Pos++] = kSuffix[Idx];
+    }
+    FileName[Pos] = L'\0';
+    return;
+  }
+
+  for (Idx = 0; kFallback[Idx] != L'\0'; ++Idx) {
+    FileName[Idx] = kFallback[Idx];
+  }
+  FileName[Idx] = L'\0';
+}
+
+STATIC
+EFI_STATUS
+T2WriteReportToEsp (
+  IN  EFI_HANDLE           DeviceHandle,
+  IN  CONST T2_REPORT_BUF  *Report,
+  OUT CHAR16               *SavedName,
+  IN  UINTN                SavedNameMaxChars
+  )
+{
+  EFI_STATUS                       Status;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
+  EFI_FILE_PROTOCOL                *Root;
+  EFI_FILE_PROTOCOL                *EfiDir;
+  EFI_FILE_PROTOCOL                *Existing;
+  EFI_FILE_PROTOCOL                *File;
+  CHAR16                           DirName[4];
+  UINTN                            Written;
+
+  if (DeviceHandle == NULL || Report->Data == NULL) {
+    return EFI_UNSUPPORTED;
+  }
+
+  Fs     = NULL;
+  Status = gBS->HandleProtocol (DeviceHandle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
+  if (EFI_ERROR (Status) || Fs == NULL || Fs->OpenVolume == NULL) {
+    return EFI_ERROR (Status) ? Status : EFI_UNSUPPORTED;
+  }
+
+  Root   = NULL;
+  Status = Fs->OpenVolume (Fs, &Root);
+  if (EFI_ERROR (Status) || Root == NULL) {
+    return EFI_ERROR (Status) ? Status : EFI_DEVICE_ERROR;
+  }
+
+  DirName[0] = L'E';
+  DirName[1] = L'F';
+  DirName[2] = L'I';
+  DirName[3] = L'\0';
+
+  EfiDir = NULL;
+  Status = Root->Open (
+                   Root,
+                   &EfiDir,
+                   DirName,
+                   EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
+                   EFI_FILE_DIRECTORY
+                   );
+  if (EFI_ERROR (Status) || EfiDir == NULL) {
+    Root->Close (Root);
+    return EFI_ERROR (Status) ? Status : EFI_DEVICE_ERROR;
+  }
+
+  T2BuildReportFilename (SavedName, SavedNameMaxChars);
+
+  // Remove any pre-existing file with the same name (e.g. fallback T2SepDiag.txt)
+  // so shorter reports never leave trailing bytes from an older run.
+  Existing = NULL;
+  Status   = EfiDir->Open (
+                       EfiDir,
+                       &Existing,
+                       SavedName,
+                       EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE,
+                       0
+                       );
+  if (!EFI_ERROR (Status) && Existing != NULL) {
+    if (Existing->Delete != NULL) {
+      (VOID)Existing->Delete (Existing);
+    } else {
+      Existing->Close (Existing);
+    }
+  }
+
+  File   = NULL;
+  Status = EfiDir->Open (
+                     EfiDir,
+                     &File,
+                     SavedName,
+                     EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
+                     0
+                     );
+  if (EFI_ERROR (Status) || File == NULL) {
+    EfiDir->Close (EfiDir);
+    Root->Close (Root);
+    return EFI_ERROR (Status) ? Status : EFI_DEVICE_ERROR;
+  }
+
+  Written = 0;
+  Status  = EFI_SUCCESS;
+  while (Written < Report->Size) {
+    UINTN  Chunk = Report->Size - Written;
+    Status = File->Write (File, &Chunk, (VOID *)(Report->Data + Written));
+    if (EFI_ERROR (Status) || Chunk == 0) {
+      if (!EFI_ERROR (Status)) {
+        Status = EFI_DEVICE_ERROR;
+      }
+      break;
+    }
+    Written += Chunk;
+  }
+
+  if (!EFI_ERROR (Status) && File->Flush != NULL) {
+    (VOID)File->Flush (File);
+  }
+
+  File->Close (File);
+  EfiDir->Close (EfiDir);
+  Root->Close (Root);
+  return Status;
+}
+
+STATIC
+VOID
+T2WaitForAnyKey (
+  IN BOOLEAN  Verbose
+  )
+{
+  EFI_INPUT_KEY  Key;
+  UINTN          EventIndex;
+
+  if (gST == NULL || gST->ConIn == NULL) {
+    return;
+  }
+
+  T2ConPrintAscii (Verbose, "\nPress any key to return to OpenCore...\n");
+  if (gST->ConIn->Reset != NULL) {
+    (VOID)gST->ConIn->Reset (gST->ConIn, FALSE);
+  }
+  if (gBS->WaitForEvent != NULL && gST->ConIn->WaitForKey != NULL) {
+    EventIndex = 0;
+    (VOID)gBS->WaitForEvent (1, &gST->ConIn->WaitForKey, &EventIndex);
+  }
+  if (gST->ConIn->ReadKeyStroke != NULL) {
+    (VOID)gST->ConIn->ReadKeyStroke (gST->ConIn, &Key);
+  }
+}
+
+EFI_STATUS
+EFIAPI
+T2SepDiagEntryPoint (
+  IN EFI_HANDLE        ImageHandle,
+  IN EFI_SYSTEM_TABLE  *SystemTable
+  )
+{
+  EFI_STATUS                 Status;
+  EFI_LOADED_IMAGE_PROTOCOL  *LoadedImage;
+  T2_SEP_DIAG_CONFIG         Config;
+  CHAR8                      *ReportMem;
+  CHAR8                      SummaryMem[1024];
+  T2_REPORT_BUF              Report;
+  T2_REPORT_BUF              Summary;
+  CHAR16                     SavedName[40];
+
+  (VOID)SystemTable;
+
+  if (gBS == NULL || gRT == NULL) {
+    return EFI_UNSUPPORTED;
+  }
+
+  // Strictly gate to Apple T2 (Gibraltar) hardware at runtime.
+  if (!T2IsGibraltarPlatform ()) {
+    DEBUG ((DEBUG_INFO, "T2SepDiag: Non-T2 platform detected, exiting\n"));
+    T2ConPrintAscii (FALSE, "T2SepDiag: Non-T2 platform detected, exiting.\n");
+    return EFI_UNSUPPORTED;
+  }
+
+  LoadedImage = NULL;
+  Status      = gBS->HandleProtocol (
+                       ImageHandle,
+                       &gEfiLoadedImageProtocolGuid,
+                       (VOID **)&LoadedImage
+                       );
+  if (!EFI_ERROR (Status) && LoadedImage != NULL) {
+    T2SepDiagParseLoadOptions (
+      (CONST CHAR16 *)LoadedImage->LoadOptions,
+      LoadedImage->LoadOptionsSize,
+      &Config
+      );
+  } else {
+    T2SepDiagParseLoadOptions (NULL, 0, &Config);
+  }
+
+  if (Config.DryRun) {
+    T2ConPrintAscii (Config.Verbose, "T2SepDiag: Gibraltar T2 detected (dry-run, no hardware accessed).\n");
+    return EFI_SUCCESS;
+  }
+
+  if (gBS->AllocatePool == NULL || gBS->FreePool == NULL) {
+    return EFI_UNSUPPORTED;
+  }
+
+  ReportMem = NULL;
+  Status    = gBS->AllocatePool (EfiBootServicesData, T2_SEP_DIAG_REPORT_CAPACITY, (VOID **)&ReportMem);
+  if (EFI_ERROR (Status) || ReportMem == NULL) {
+    T2ConPrintAscii (Config.Verbose, "T2SepDiag: Out of memory.\n");
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  T2BufInit (&Report, ReportMem, T2_SEP_DIAG_REPORT_CAPACITY);
+  T2BufInit (&Summary, SummaryMem, sizeof (SummaryMem));
+
+  T2BufAppendAscii (&Report, "T2SepDiag v0.1.0 - Apple T2 (Gibraltar) UEFI Diagnostic Report\n");
+  T2BufAppendAscii (&Report, "Mode: ");
+  if (Config.ActionMask == 0) {
+    T2BufAppendAscii (&Report, "READ-ONLY\n");
+  } else {
+    T2BufAppendAscii (&Report, "EXPERIMENTAL");
+    if ((Config.ActionMask & T2_SEP_ACTION_FLR) != 0) {
+      T2BufAppendAscii (&Report, " --flr-sep");
+    }
+    if ((Config.ActionMask & T2_SEP_ACTION_REARM) != 0) {
+      T2BufAppendAscii (&Report, " --rearm-sep");
+    }
+    if ((Config.ActionMask & T2_SEP_ACTION_DRAIN) != 0) {
+      T2BufAppendAscii (&Report, " --drain-sep");
+    }
+    T2BufAppendChar (&Report, '\n');
+  }
+
+  T2BufAppendAscii (&Summary, "T2SepDiag v0.1.0 (Gibraltar T2)\n");
+  T2BufAppendAscii (&Summary, (Config.ActionMask == 0) ? "Mode: READ-ONLY\n" : "Mode: EXPERIMENTAL SEP RECOVERY\n");
+
+  T2DumpRtcAndSmc (&Report, &Summary);
+  T2DumpApplePciAndSepm (Config.ActionMask, &Report, &Summary);
+  T2DumpNvramAllGuids (&Report, &Summary);
+
+  if (Report.Truncated) {
+    T2BufAppendAscii (&Summary, "NOTE: Report reached 128KB cap and was truncated.\n");
+  }
+
+  if (!Config.NoFile) {
+    ZeroMem (SavedName, sizeof (SavedName));
+    Status = T2WriteReportToEsp (
+               (LoadedImage != NULL) ? LoadedImage->DeviceHandle : NULL,
+               &Report,
+               SavedName,
+               sizeof (SavedName) / sizeof (SavedName[0])
+               );
+    if (!EFI_ERROR (Status)) {
+      T2BufAppendAscii (&Summary, "Saved: \\EFI\\");
+      T2BufAppendChar16AsAscii (&Summary, SavedName);
+      T2BufAppendAscii (&Summary, " (");
+      T2BufAppendDec (&Summary, Report.Size);
+      T2BufAppendAscii (&Summary, " bytes)\n");
+    } else {
+      T2BufAppendAscii (&Summary, "ESP write skipped/failed (status=0x");
+      T2BufAppendHex (&Summary, (UINT64)Status, 16);
+      T2BufAppendAscii (&Summary, ")\n");
+    }
+  } else {
+    T2BufAppendAscii (&Summary, "File write disabled (--no-file).\n");
+  }
+
+  if (Config.Verbose) {
+    T2ConPrintAscii (TRUE, Report.Data);
+    T2ConPrintAscii (TRUE, "\n");
+  }
+  T2ConPrintAscii (Config.Verbose, Summary.Data);
+
+  gBS->FreePool (ReportMem);
+
+  if (!Config.NoPause) {
+    T2WaitForAnyKey (Config.Verbose);
+  }
+
+  return EFI_SUCCESS;
+}

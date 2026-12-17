@@ -108,25 +108,39 @@ class TestVerifyEfi(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"\.reloc"):
                 verify_efi.parse_pe_info(efi)
 
-    def test_rejects_wrong_architecture_and_subsystem(self) -> None:
+    def test_accepts_efi_application_and_rejects_wrong_architecture_and_subsystem(self) -> None:
         with tempfile.TemporaryDirectory() as td:
+            app = Path(td) / "T2SepDiag.efi"
+            app.write_bytes(build_synthetic_pe(section_align=0x20, subsystem=10))
+            info = verify_efi.parse_pe_info(app)
+            self.assertEqual(info["subsystem"], 10)
+            self.assertEqual(info["subsystem_name"], "EFI_APPLICATION")
+
             efi = Path(td) / "Arm64.efi"
             efi.write_bytes(build_synthetic_pe(machine=0xAA64))
             with self.assertRaisesRegex(ValueError, "AMD64"):
                 verify_efi.parse_pe_info(efi)
 
-            app = Path(td) / "App.efi"
-            app.write_bytes(build_synthetic_pe(subsystem=10))
+            win = Path(td) / "WinConsole.efi"
+            win.write_bytes(build_synthetic_pe(subsystem=3))
             with self.assertRaisesRegex(ValueError, "subsystem"):
-                verify_efi.parse_pe_info(app)
+                verify_efi.parse_pe_info(win)
 
 
 class TestCheckBridgePatcher(unittest.TestCase):
-    def _make_bp(self, td: Path, drivers_plist: list[dict], py_snippet: str = "") -> Path:
+    def _make_bp(
+        self,
+        td: Path,
+        drivers_plist: list[dict],
+        py_snippet: str = "",
+        tools_plist: list[dict] | None = None,
+    ) -> Path:
         bp = td / "bridgepatcher"
         (bp / "payloads" / "Config").mkdir(parents=True)
         (bp / "bridgepatcher" / "efi_builder").mkdir(parents=True)
-        cfg = {"UEFI": {"Drivers": drivers_plist}}
+        cfg: dict[str, object] = {"UEFI": {"Drivers": drivers_plist}}
+        if tools_plist is not None:
+            cfg["Misc"] = {"Tools": tools_plist}
         (bp / "payloads" / "Config" / "config.plist").write_bytes(plistlib.dumps(cfg))
         (bp / "bridgepatcher" / "efi_builder" / "build.py").write_text(py_snippet, encoding="utf-8")
         return bp
@@ -139,7 +153,10 @@ class TestCheckBridgePatcher(unittest.TestCase):
                     {"Path": "OpenRuntime.efi", "Enabled": False, "Arguments": ""},
                     {"Path": "T2ShutdownFix.efi", "Enabled": False, "Arguments": "--osinfo --wlf"},
                 ],
-                py_snippet='DRIVER = "T2ShutdownFix.efi"\n',
+                py_snippet='DRIVER = "T2ShutdownFix.efi"\nTOOL = "T2SepDiag.efi"\n',
+                tools_plist=[
+                    {"Path": "T2SepDiag.efi", "Enabled": False, "Arguments": "--no-pause"},
+                ],
             )
             problems = check_bp.run_checks(REPO_ROOT, bp)
             self.assertEqual(problems, [])
@@ -151,14 +168,19 @@ class TestCheckBridgePatcher(unittest.TestCase):
                 [
                     {"Path": "T2ShutdownFix.efi", "Enabled": True, "Arguments": "--bogus-flag"},
                     {"Path": "OpenRuntime.efi", "Enabled": False, "Arguments": ""},
+                    {"Path": "T2SepDiag.efi", "Enabled": False, "Arguments": ""},
                     {"Path": "T2NonExistent.efi", "Enabled": False, "Arguments": ""},
                 ],
                 py_snippet='OLD = "T2TypoDriver.efi"\n',
+                tools_plist=[
+                    {"Path": "T2SepDiag.efi", "Enabled": False, "Arguments": "--bad-tool-arg"},
+                ],
             )
             problems = check_bp.run_checks(REPO_ROOT, bp)
             rules = {p["rule"] for p in problems}
             self.assertIn("bridgepatcher-template-enabled", rules)
             self.assertIn("bridgepatcher-driver-order", rules)
+            self.assertIn("bridgepatcher-tool-in-drivers", rules)
             self.assertIn("bridgepatcher-unknown-arg", rules)
             self.assertIn("bridgepatcher-unknown-driver", rules)
 

@@ -1,0 +1,1217 @@
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "T2SepDiag.h"
+
+EFI_BOOT_SERVICES     *gBS = NULL;
+EFI_RUNTIME_SERVICES  *gRT = NULL;
+EFI_SYSTEM_TABLE      *gST = NULL;
+
+EFI_GUID gEfiLoadedImageProtocolGuid =
+  { 0x5B1B31A1, 0x9562, 0x11D2, { 0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B } };
+EFI_GUID gEfiEventExitBootServicesGuid =
+  { 0x27ABF055, 0xB1B8, 0x4C26, { 0x80, 0x48, 0x74, 0x8F, 0x37, 0xBA, 0xA2, 0xDF } };
+EFI_GUID gEfiEventVirtualAddressChangeGuid =
+  { 0x13FA7698, 0xC831, 0x49C7, { 0x87, 0xEA, 0x8F, 0x43, 0xFC, 0xC2, 0x51, 0x96 } };
+EFI_GUID gEfiPciIoProtocolGuid =
+  { 0x4CF5B200, 0x68B8, 0x4CA5, { 0x9E, 0xEC, 0xB2, 0x3E, 0x3F, 0x50, 0x02, 0x9A } };
+EFI_GUID gEfiSimpleFileSystemProtocolGuid =
+  { 0x964E5B22, 0x6459, 0x11D2, { 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B } };
+
+static const EFI_GUID kSysInfoGuid   = APPLE_T2_SYSTEM_INFO_PROTOCOL_GUID;
+static const EFI_GUID kGebkGuid      = APPLE_T2_GEBK_PROTOCOL_GUID;
+static const EFI_GUID kSmcIoGuid     = APPLE_T2_SMC_IO_PROTOCOL_GUID;
+static const EFI_GUID kRtcRamGuid    = APPLE_T2_RTC_RAM_PROTOCOL_GUID;
+static const EFI_GUID kDebugLogGuid  = APPLE_T2_DEBUG_LOG_PROTOCOL_GUID;
+
+static const EFI_GUID kAppleBootGuid       = APPLE_BOOT_VARIABLE_GUID;
+static const EFI_GUID kAppleSecureBootGuid = APPLE_SECURE_BOOT_VARIABLE_GUID;
+static const EFI_GUID kAppleFailedBootGuid = APPLE_FAILED_BOOT_VARIABLE_GUID;
+static const EFI_GUID kOpenCoreGuid        = OPENCORE_VENDOR_VARIABLE_GUID;
+
+#define MAX_PCI_DEVS     8
+#define MAX_NVRAM_ITEMS  16
+#define MAX_FIFO_MSGS    8
+#define MAX_MMIO_TRACE   128
+
+typedef struct {
+  UINTN   Seg, Bus, Dev, Func;
+  UINT8   Cfg[256];
+  BOOLEAN SimulateFlrClear;
+  int     FlrCrsPollsLeft;
+
+  BOOLEAN Bar4AllOnes;
+  UINT32  InboxCtrl;
+  UINT32  OutboxCtrl;
+  UINT32  StatusReg;
+  UINT32  IntDisable;
+  UINT32  IntEnable;
+  UINT32  AkfCtrl0;
+  UINT32  AkfCtrl1;
+
+  BOOLEAN StuckInboxNotEmpty;
+  UINT32  Fifo[MAX_FIFO_MSGS][4];
+  int     FifoHead;
+  int     FifoCount;
+
+  int     Bar4ReadCalls;
+  int     Bar4MsgReadCalls;
+  int     Bar4WriteCalls;
+  int     PciWriteCalls;
+
+  EFI_PCI_IO_PROTOCOL Proto;
+} MOCK_PCI_DEV;
+
+typedef struct {
+  EFI_GUID     Guid;
+  CHAR16       Name[64];
+  UINT32       Attrs;
+  UINT8        Data[128];
+  UINTN        DataSize;
+  BOOLEAN      IsSensitive;
+} MOCK_NVRAM_ITEM;
+
+typedef struct {
+  BOOLEAN  HasSysInfo;
+  BOOLEAN  IsGibraltar;
+  BOOLEAN  HasGebk;
+  BOOLEAN  GebkNonZero;
+  BOOLEAN  HasSmcIo;
+  BOOLEAN  SmcHbkpNonZero;
+  INT8     SmcMssd;
+  UINT8    SmcMssp;
+  UINT8    SmcEfbs;
+  BOOLEAN  HasRtcRam;
+  UINT8    RtcWlf[4];
+  BOOLEAN  HasDebugLog;
+  BOOLEAN  HasTime;
+  EFI_TIME Now;
+
+  int           PciCount;
+  MOCK_PCI_DEV  PciDevs[MAX_PCI_DEVS];
+  char          MmioTrace[MAX_MMIO_TRACE][48];
+  int           MmioTraceCount;
+
+  int              NvramCount;
+  MOCK_NVRAM_ITEM  Nvram[MAX_NVRAM_ITEMS];
+  BOOLEAN          ForceSmallNameRetryOnce;
+  BOOLEAN          DidSmallNameRetry;
+  int              SensitivePayloadReadViolations;
+  int              NvramCalls;
+
+  BOOLEAN  HasEsp;
+  BOOLEAN  PreExistingFile;
+  int      DeletedExistingCount;
+  int      FsOpenCalls;
+  CHAR16   SavedFileName[64];
+  char     SavedReport[T2_SEP_DIAG_REPORT_CAPACITY];
+  UINTN    SavedReportSize;
+
+  char     ConsoleBuf[T2_SEP_DIAG_REPORT_CAPACITY];
+  UINTN    ConsoleLen;
+  int      DebugLogPrints;
+  int      ConInResetCalls;
+  int      WaitForEventCalls;
+  int      ReadKeyCalls;
+  UINT64   TotalStallUs;
+
+  int      PoolAllocCount;
+  int      PoolFreeCount;
+
+  EFI_LOADED_IMAGE_PROTOCOL  LoadedImage;
+} MOCK_ENV;
+
+static MOCK_ENV gEnv;
+
+static void
+TraceOp (const char *Entry)
+{
+  if (gEnv.MmioTraceCount < MAX_MMIO_TRACE) {
+    snprintf (gEnv.MmioTrace[gEnv.MmioTraceCount++], sizeof (gEnv.MmioTrace[0]), "%s", Entry);
+  }
+}
+
+static void
+SetCfg16 (MOCK_PCI_DEV *Dev, UINT32 Off, UINT16 Val)
+{
+  Dev->Cfg[Off]     = (UINT8)(Val & 0xFFU);
+  Dev->Cfg[Off + 1] = (UINT8)((Val >> 8) & 0xFFU);
+}
+
+static void
+SetCfg32 (MOCK_PCI_DEV *Dev, UINT32 Off, UINT32 Val)
+{
+  Dev->Cfg[Off]     = (UINT8)(Val & 0xFFU);
+  Dev->Cfg[Off + 1] = (UINT8)((Val >> 8) & 0xFFU);
+  Dev->Cfg[Off + 2] = (UINT8)((Val >> 16) & 0xFFU);
+  Dev->Cfg[Off + 3] = (UINT8)((Val >> 24) & 0xFFU);
+}
+
+static UINT16
+GetCfg16 (const MOCK_PCI_DEV *Dev, UINT32 Off)
+{
+  return (UINT16)(Dev->Cfg[Off] | ((UINT16)Dev->Cfg[Off + 1] << 8));
+}
+
+static UINT32
+GetCfg32 (const MOCK_PCI_DEV *Dev, UINT32 Off)
+{
+  return (UINT32)Dev->Cfg[Off]
+         | ((UINT32)Dev->Cfg[Off + 1] << 8)
+         | ((UINT32)Dev->Cfg[Off + 2] << 16)
+         | ((UINT32)Dev->Cfg[Off + 3] << 24);
+}
+
+static MOCK_PCI_DEV *
+PciDevFromProto (EFI_PCI_IO_PROTOCOL *This)
+{
+  for (int i = 0; i < gEnv.PciCount; ++i) {
+    if (&gEnv.PciDevs[i].Proto == This) {
+      return &gEnv.PciDevs[i];
+    }
+  }
+  return NULL;
+}
+
+static EFI_STATUS EFIAPI
+MockPciGetLocation (EFI_PCI_IO_PROTOCOL *This, UINTN *Seg, UINTN *Bus, UINTN *Dev, UINTN *Func)
+{
+  MOCK_PCI_DEV *D = PciDevFromProto (This);
+  assert (D != NULL);
+  *Seg  = D->Seg;
+  *Bus  = D->Bus;
+  *Dev  = D->Dev;
+  *Func = D->Func;
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI
+MockPciCfgRead (EFI_PCI_IO_PROTOCOL *This, EFI_PCI_IO_PROTOCOL_WIDTH Width, UINT32 Offset, UINTN Count, VOID *Buffer)
+{
+  MOCK_PCI_DEV *D = PciDevFromProto (This);
+  assert (D != NULL);
+
+  if (Offset == 0x00 && Width == EfiPciIoWidthUint16 && D->FlrCrsPollsLeft > 0) {
+    D->FlrCrsPollsLeft--;
+    *(UINT16 *)Buffer = 0xFFFFU;
+    return EFI_SUCCESS;
+  }
+
+  UINTN ElemSize = (Width == EfiPciIoWidthUint8) ? 1U : (Width == EfiPciIoWidthUint16) ? 2U : 4U;
+  assert (Offset + ElemSize * Count <= sizeof (D->Cfg));
+  memcpy (Buffer, &D->Cfg[Offset], ElemSize * Count);
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI
+MockPciCfgWrite (EFI_PCI_IO_PROTOCOL *This, EFI_PCI_IO_PROTOCOL_WIDTH Width, UINT32 Offset, UINTN Count, VOID *Buffer)
+{
+  MOCK_PCI_DEV *D = PciDevFromProto (This);
+  assert (D != NULL);
+  D->PciWriteCalls++;
+
+  UINTN ElemSize = (Width == EfiPciIoWidthUint8) ? 1U : (Width == EfiPciIoWidthUint16) ? 2U : 4U;
+  assert (Offset + ElemSize * Count <= sizeof (D->Cfg));
+
+  // Detect PCIe FLR initiation at DevCtl (CapOff 0x50 + 0x08 = 0x58, bit 15)
+  if (Width == EfiPciIoWidthUint16 && Offset == 0x58 && ((*(UINT16 *)Buffer) & 0x8000U) != 0) {
+    TraceOp ("pci:flr");
+    if (D->SimulateFlrClear) {
+      SetCfg16 (D, 0x04, 0x0000U); // Clear MSE/BME
+      SetCfg32 (D, 0x20, 0x00000004U); // Zero 64-bit BAR4 low address bits
+      SetCfg32 (D, 0x24, 0x00000000U); // Zero BAR4 high bits
+    }
+    return EFI_SUCCESS;
+  }
+
+  memcpy (&D->Cfg[Offset], Buffer, ElemSize * Count);
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI
+MockPciMemRead (EFI_PCI_IO_PROTOCOL *This, EFI_PCI_IO_PROTOCOL_WIDTH Width, UINT8 BarIndex, UINT64 Offset, UINTN Count, VOID *Buffer)
+{
+  MOCK_PCI_DEV *D = PciDevFromProto (This);
+  assert (D != NULL);
+  assert (Width == EfiPciIoWidthUint32 && Count == 1 && BarIndex == APPLE_T2_SEPM_BAR_INDEX);
+  D->Bar4ReadCalls++;
+
+  UINT32 *Out = (UINT32 *)Buffer;
+  if (D->Bar4AllOnes) {
+    *Out = 0xFFFFFFFFU;
+    return EFI_SUCCESS;
+  }
+
+  switch (Offset) {
+    case APPLE_T2_SEPM_REG_INBOX_CTRL:
+      if (D->StuckInboxNotEmpty || D->FifoHead < D->FifoCount) {
+        *Out = D->InboxCtrl & ~APPLE_T2_SEPM_INBOX_EMPTY_BIT;
+      } else {
+        *Out = D->InboxCtrl | APPLE_T2_SEPM_INBOX_EMPTY_BIT;
+      }
+      return EFI_SUCCESS;
+    case APPLE_T2_SEPM_REG_OUTBOX_CTRL:
+      *Out = D->OutboxCtrl;
+      return EFI_SUCCESS;
+    case APPLE_T2_SEPM_REG_STATUS:
+      *Out = D->StatusReg;
+      return EFI_SUCCESS;
+    case APPLE_T2_SEPM_REG_INT_DISABLE:
+      *Out = D->IntDisable;
+      return EFI_SUCCESS;
+    case APPLE_T2_SEPM_REG_INT_ENABLE:
+      *Out = D->IntEnable;
+      return EFI_SUCCESS;
+    case APPLE_T2_SEPM_REG_AKF_CTRL0:
+      *Out = D->AkfCtrl0;
+      return EFI_SUCCESS;
+    case APPLE_T2_SEPM_REG_AKF_CTRL1:
+      *Out = D->AkfCtrl1;
+      return EFI_SUCCESS;
+    case APPLE_T2_SEPM_REG_INBOX_MSG0:
+    case APPLE_T2_SEPM_REG_INBOX_MSG1:
+    case APPLE_T2_SEPM_REG_INBOX_MSG2:
+    case APPLE_T2_SEPM_REG_INBOX_MSG3: {
+      UINTN WordIdx = (UINTN)((Offset - APPLE_T2_SEPM_REG_INBOX_MSG0) / 4ULL);
+      D->Bar4MsgReadCalls++;
+      if (D->FifoHead < D->FifoCount) {
+        *Out = D->Fifo[D->FifoHead][WordIdx];
+        if (WordIdx == 3U) {
+          TraceOp ("mmio:pop_msg");
+          D->FifoHead++;
+        }
+      } else {
+        *Out = 0xDEADBEEFU;
+      }
+      return EFI_SUCCESS;
+    }
+    default:
+      *Out = 0;
+      return EFI_SUCCESS;
+  }
+}
+
+static EFI_STATUS EFIAPI
+MockPciMemWrite (EFI_PCI_IO_PROTOCOL *This, EFI_PCI_IO_PROTOCOL_WIDTH Width, UINT8 BarIndex, UINT64 Offset, UINTN Count, VOID *Buffer)
+{
+  MOCK_PCI_DEV *D = PciDevFromProto (This);
+  assert (D != NULL);
+  assert (Width == EfiPciIoWidthUint32 && Count == 1 && BarIndex == APPLE_T2_SEPM_BAR_INDEX);
+  D->Bar4WriteCalls++;
+
+  UINT32 Val = *(UINT32 *)Buffer;
+  switch (Offset) {
+    case APPLE_T2_SEPM_REG_INT_DISABLE:
+      D->IntDisable = Val;
+      TraceOp ("mmio:int_disable");
+      return EFI_SUCCESS;
+    case APPLE_T2_SEPM_REG_INT_ENABLE:
+      D->IntEnable = Val;
+      TraceOp ("mmio:int_enable");
+      return EFI_SUCCESS;
+    case APPLE_T2_SEPM_REG_AKF_CTRL0:
+      D->AkfCtrl0 = Val;
+      TraceOp ("mmio:akf0");
+      return EFI_SUCCESS;
+    case APPLE_T2_SEPM_REG_AKF_CTRL1:
+      D->AkfCtrl1 = Val;
+      TraceOp ("mmio:akf1");
+      return EFI_SUCCESS;
+    default:
+      return EFI_SUCCESS;
+  }
+}
+
+static BOOLEAN EFIAPI
+MockIsGibraltar (APPLE_T2_SYSTEM_INFO_PROTOCOL *This)
+{
+  (VOID)This;
+  return gEnv.IsGibraltar;
+}
+
+static EFI_STATUS EFIAPI
+MockGebkGetKey (APPLE_T2_GEBK_PROTOCOL *This, UINT32 Key, VOID *Buf, UINTN *Size)
+{
+  (VOID)This;
+  if (Key != APPLE_SMC_KEY_HBKP || *Size < 32) {
+    return EFI_NOT_FOUND;
+  }
+  memset (Buf, gEnv.GebkNonZero ? 0xAB : 0x00, 32);
+  *Size = 32;
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI
+MockSmcRead (APPLE_T2_SMC_IO_PROTOCOL *This, UINT32 Key, UINT8 Size, UINT8 *Value)
+{
+  (VOID)This;
+  if (Key == APPLE_SMC_KEY_HBKP && Size == 32) {
+    memset (Value, gEnv.SmcHbkpNonZero ? 0xCD : 0x00, 32);
+    return EFI_SUCCESS;
+  }
+  if (Key == APPLE_SMC_KEY_MSSD && Size == 1) {
+    Value[0] = (UINT8)gEnv.SmcMssd;
+    return EFI_SUCCESS;
+  }
+  if (Key == APPLE_SMC_KEY_MSSP && Size == 1) {
+    Value[0] = gEnv.SmcMssp;
+    return EFI_SUCCESS;
+  }
+  if (Key == APPLE_SMC_KEY_EFBS && Size == 1) {
+    Value[0] = gEnv.SmcEfbs;
+    return EFI_SUCCESS;
+  }
+  if (Key == APPLE_SMC_KEY_LSSB && Size == 2) {
+    Value[0] = 0x01;
+    Value[1] = 0x02;
+    return EFI_SUCCESS;
+  }
+  return EFI_NOT_FOUND;
+}
+
+static EFI_STATUS EFIAPI
+MockRtcRead (APPLE_T2_RTC_RAM_PROTOCOL *This, UINT8 *Buf, UINTN Size, UINTN Addr)
+{
+  (VOID)This;
+  if (Addr != APPLE_RTC_WLF_OFFSET || Size != APPLE_RTC_WLF_SIZE) {
+    return EFI_NOT_FOUND;
+  }
+  memcpy (Buf, gEnv.RtcWlf, 4);
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI
+MockDebugLogPrint (CONST CHAR8 *Msg)
+{
+  (VOID)Msg;
+  gEnv.DebugLogPrints++;
+  return EFI_SUCCESS;
+}
+
+static APPLE_T2_SYSTEM_INFO_PROTOCOL  gMockSysInfo  = { 1, MockIsGibraltar };
+static APPLE_T2_GEBK_PROTOCOL         gMockGebk     = { 1, NULL, MockGebkGetKey, NULL };
+static APPLE_T2_SMC_IO_PROTOCOL       gMockSmcIo    = { 1, MockSmcRead, NULL };
+static APPLE_T2_RTC_RAM_PROTOCOL      gMockRtcRam   = { NULL, MockRtcRead, NULL };
+static APPLE_T2_DEBUG_LOG_PROTOCOL    gMockDebugLog = { 0x10000, MockDebugLogPrint, NULL, NULL, NULL };
+
+static EFI_FILE_PROTOCOL  gMockRootDir;
+static EFI_FILE_PROTOCOL  gMockEfiDir;
+static EFI_FILE_PROTOCOL  gMockExistingFile;
+static EFI_FILE_PROTOCOL  gMockReportFile;
+
+static UINTN
+Str16Len (const CHAR16 *S)
+{
+  UINTN N = 0;
+  while (S[N] != L'\0') ++N;
+  return N;
+}
+
+static BOOLEAN
+Str16Eq (const CHAR16 *A, const CHAR16 *B)
+{
+  while (*A != 0 && *B != 0) {
+    if (*A != *B) return FALSE;
+    ++A;
+    ++B;
+  }
+  return *A == *B;
+}
+
+static EFI_STATUS EFIAPI
+MockFileClose (EFI_FILE_PROTOCOL *This)
+{
+  (VOID)This;
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI
+MockFileFlush (EFI_FILE_PROTOCOL *This)
+{
+  (VOID)This;
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI
+MockFileDelete (EFI_FILE_PROTOCOL *This)
+{
+  assert (This == &gMockExistingFile);
+  gEnv.DeletedExistingCount++;
+  gEnv.PreExistingFile = FALSE;
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI
+MockFileWrite (EFI_FILE_PROTOCOL *This, UINTN *BufferSize, VOID *Buffer)
+{
+  assert (This == &gMockReportFile);
+  UINTN N = *BufferSize;
+  if (gEnv.SavedReportSize + N >= sizeof (gEnv.SavedReport)) {
+    N = sizeof (gEnv.SavedReport) - 1U - gEnv.SavedReportSize;
+  }
+  memcpy (gEnv.SavedReport + gEnv.SavedReportSize, Buffer, N);
+  gEnv.SavedReportSize += N;
+  gEnv.SavedReport[gEnv.SavedReportSize] = '\0';
+  *BufferSize = N;
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI
+MockRootOpen (EFI_FILE_PROTOCOL *This, EFI_FILE_PROTOCOL **NewHandle, CHAR16 *FileName, UINT64 OpenMode, UINT64 Attrs)
+{
+  (VOID)This;
+  (VOID)OpenMode;
+  (VOID)Attrs;
+  gEnv.FsOpenCalls++;
+  if (Str16Eq (FileName, L"EFI")) {
+    *NewHandle = &gMockEfiDir;
+    return EFI_SUCCESS;
+  }
+  return EFI_NOT_FOUND;
+}
+
+static EFI_STATUS EFIAPI
+MockEfiDirOpen (EFI_FILE_PROTOCOL *This, EFI_FILE_PROTOCOL **NewHandle, CHAR16 *FileName, UINT64 OpenMode, UINT64 Attrs)
+{
+  (VOID)This;
+  (VOID)Attrs;
+  gEnv.FsOpenCalls++;
+  if ((OpenMode & EFI_FILE_MODE_CREATE) == 0) {
+    if (gEnv.PreExistingFile) {
+      *NewHandle = &gMockExistingFile;
+      return EFI_SUCCESS;
+    }
+    return EFI_NOT_FOUND;
+  }
+
+  UINTN Len = Str16Len (FileName);
+  assert (Len < sizeof (gEnv.SavedFileName) / sizeof (gEnv.SavedFileName[0]));
+  memcpy (gEnv.SavedFileName, FileName, (Len + 1U) * sizeof (CHAR16));
+  gEnv.SavedReportSize = 0;
+  gEnv.SavedReport[0]  = '\0';
+  *NewHandle           = &gMockReportFile;
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI
+MockOpenVolume (EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *This, EFI_FILE_PROTOCOL **Root)
+{
+  (VOID)This;
+  *Root = &gMockRootDir;
+  return EFI_SUCCESS;
+}
+
+static EFI_SIMPLE_FILE_SYSTEM_PROTOCOL gMockFs = { 0x10000, MockOpenVolume };
+
+static EFI_STATUS EFIAPI
+MockConOutString (EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *This, CHAR16 *String)
+{
+  (VOID)This;
+  for (UINTN i = 0; String[i] != L'\0'; ++i) {
+    if (gEnv.ConsoleLen + 1 < sizeof (gEnv.ConsoleBuf)) {
+      gEnv.ConsoleBuf[gEnv.ConsoleLen++] = (CHAR8)(String[i] & 0x7FU);
+      gEnv.ConsoleBuf[gEnv.ConsoleLen]   = '\0';
+    }
+  }
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI
+MockConInReset (EFI_SIMPLE_TEXT_INPUT_PROTOCOL *This, BOOLEAN Extended)
+{
+  (VOID)This;
+  (VOID)Extended;
+  gEnv.ConInResetCalls++;
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI
+MockConInReadKey (EFI_SIMPLE_TEXT_INPUT_PROTOCOL *This, EFI_INPUT_KEY *Key)
+{
+  (VOID)This;
+  gEnv.ReadKeyCalls++;
+  Key->ScanCode    = 0;
+  Key->UnicodeChar = L' ';
+  return EFI_SUCCESS;
+}
+
+static EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL gMockConOut = { NULL, MockConOutString };
+static EFI_SIMPLE_TEXT_INPUT_PROTOCOL  gMockConIn  = { MockConInReset, MockConInReadKey, (EFI_EVENT)0x7777 };
+
+static EFI_STATUS EFIAPI
+MockAllocatePool (EFI_MEMORY_TYPE Type, UINTN Size, VOID **Buffer)
+{
+  (VOID)Type;
+  *Buffer = malloc (Size);
+  if (*Buffer == NULL) {
+    return EFI_OUT_OF_RESOURCES;
+  }
+  gEnv.PoolAllocCount++;
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI
+MockFreePool (VOID *Buffer)
+{
+  free (Buffer);
+  gEnv.PoolFreeCount++;
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI
+MockLocateProtocol (EFI_GUID *Protocol, VOID *Reg, VOID **Interface)
+{
+  (VOID)Reg;
+  if (CompareGuid (Protocol, &kSysInfoGuid)) {
+    if (!gEnv.HasSysInfo) return EFI_NOT_FOUND;
+    *Interface = &gMockSysInfo;
+    return EFI_SUCCESS;
+  }
+  if (CompareGuid (Protocol, &kGebkGuid)) {
+    if (!gEnv.HasGebk) return EFI_NOT_FOUND;
+    *Interface = &gMockGebk;
+    return EFI_SUCCESS;
+  }
+  if (CompareGuid (Protocol, &kSmcIoGuid)) {
+    if (!gEnv.HasSmcIo) return EFI_NOT_FOUND;
+    *Interface = &gMockSmcIo;
+    return EFI_SUCCESS;
+  }
+  if (CompareGuid (Protocol, &kRtcRamGuid)) {
+    if (!gEnv.HasRtcRam) return EFI_NOT_FOUND;
+    *Interface = &gMockRtcRam;
+    return EFI_SUCCESS;
+  }
+  if (CompareGuid (Protocol, &kDebugLogGuid)) {
+    if (!gEnv.HasDebugLog) return EFI_NOT_FOUND;
+    *Interface = &gMockDebugLog;
+    return EFI_SUCCESS;
+  }
+  return EFI_NOT_FOUND;
+}
+
+static EFI_STATUS EFIAPI
+MockLocateHandleBuffer (EFI_LOCATE_SEARCH_TYPE SearchType, EFI_GUID *Protocol, VOID *SearchKey, UINTN *NoHandles, EFI_HANDLE **Buffer)
+{
+  (VOID)SearchType;
+  (VOID)SearchKey;
+  if (CompareGuid (Protocol, &gEfiPciIoProtocolGuid)) {
+    if (gEnv.PciCount == 0) {
+      return EFI_NOT_FOUND;
+    }
+    EFI_HANDLE *Arr = NULL;
+    EFI_STATUS St = MockAllocatePool (EfiBootServicesData, (UINTN)gEnv.PciCount * sizeof (EFI_HANDLE), (VOID **)&Arr);
+    if (EFI_ERROR (St)) return St;
+    for (int i = 0; i < gEnv.PciCount; ++i) {
+      Arr[i] = (EFI_HANDLE)(uintptr_t)(0x2000 + i);
+    }
+    *NoHandles = (UINTN)gEnv.PciCount;
+    *Buffer    = Arr;
+    return EFI_SUCCESS;
+  }
+  return EFI_NOT_FOUND;
+}
+
+static EFI_STATUS EFIAPI
+MockHandleProtocol (EFI_HANDLE Handle, EFI_GUID *Protocol, VOID **Interface)
+{
+  if (CompareGuid (Protocol, &gEfiLoadedImageProtocolGuid)) {
+    *Interface = &gEnv.LoadedImage;
+    return EFI_SUCCESS;
+  }
+  if (CompareGuid (Protocol, &gEfiSimpleFileSystemProtocolGuid)) {
+    if (!gEnv.HasEsp || Handle != (EFI_HANDLE)0xE500) {
+      return EFI_UNSUPPORTED;
+    }
+    *Interface = &gMockFs;
+    return EFI_SUCCESS;
+  }
+  if (CompareGuid (Protocol, &gEfiPciIoProtocolGuid)) {
+    uintptr_t Idx = (uintptr_t)Handle - 0x2000U;
+    if (Idx < (uintptr_t)gEnv.PciCount) {
+      *Interface = &gEnv.PciDevs[Idx].Proto;
+      return EFI_SUCCESS;
+    }
+    return EFI_UNSUPPORTED;
+  }
+  return EFI_NOT_FOUND;
+}
+
+static EFI_STATUS EFIAPI
+MockWaitForEvent (UINTN NumEvents, EFI_EVENT *Events, UINTN *Index)
+{
+  (VOID)NumEvents;
+  (VOID)Events;
+  gEnv.WaitForEventCalls++;
+  *Index = 0;
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI
+MockStall (UINTN Microseconds)
+{
+  gEnv.TotalStallUs += Microseconds;
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI
+MockGetTime (EFI_TIME *Time, EFI_TIME_CAPABILITIES *Caps)
+{
+  (VOID)Caps;
+  if (!gEnv.HasTime) {
+    return EFI_UNSUPPORTED;
+  }
+  *Time = gEnv.Now;
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI
+MockGetNextVariableName (UINTN *NameSize, CHAR16 *Name, EFI_GUID *Guid)
+{
+  gEnv.NvramCalls++;
+  int NextIdx = 0;
+
+  if (Name[0] != L'\0') {
+    NextIdx = -1;
+    for (int i = 0; i < gEnv.NvramCount; ++i) {
+      if (CompareGuid (&gEnv.Nvram[i].Guid, Guid) && Str16Eq (gEnv.Nvram[i].Name, Name)) {
+        NextIdx = i + 1;
+        break;
+      }
+    }
+    if (NextIdx < 0) {
+      return EFI_INVALID_PARAMETER;
+    }
+  }
+
+  if (NextIdx >= gEnv.NvramCount) {
+    return EFI_NOT_FOUND;
+  }
+
+  if (gEnv.ForceSmallNameRetryOnce && !gEnv.DidSmallNameRetry && NextIdx == 0) {
+    gEnv.DidSmallNameRetry = TRUE;
+    *NameSize = 1024U;
+    return EFI_BUFFER_TOO_SMALL;
+  }
+
+  UINTN Needed = (Str16Len (gEnv.Nvram[NextIdx].Name) + 1U) * sizeof (CHAR16);
+  if (*NameSize < Needed) {
+    *NameSize = Needed;
+    return EFI_BUFFER_TOO_SMALL;
+  }
+
+  memcpy (Name, gEnv.Nvram[NextIdx].Name, Needed);
+  *Guid     = gEnv.Nvram[NextIdx].Guid;
+  *NameSize = Needed;
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI
+MockGetVariable (CHAR16 *Name, EFI_GUID *Guid, UINT32 *Attrs, UINTN *DataSize, VOID *Data)
+{
+  gEnv.NvramCalls++;
+  for (int i = 0; i < gEnv.NvramCount; ++i) {
+    if (CompareGuid (&gEnv.Nvram[i].Guid, Guid) && Str16Eq (gEnv.Nvram[i].Name, Name)) {
+      if (Attrs != NULL) {
+        *Attrs = gEnv.Nvram[i].Attrs;
+      }
+      if (gEnv.Nvram[i].IsSensitive && Data != NULL) {
+        gEnv.SensitivePayloadReadViolations++;
+      }
+      if (*DataSize < gEnv.Nvram[i].DataSize) {
+        *DataSize = gEnv.Nvram[i].DataSize;
+        return EFI_BUFFER_TOO_SMALL;
+      }
+      if (Data != NULL && gEnv.Nvram[i].DataSize > 0) {
+        memcpy (Data, gEnv.Nvram[i].Data, gEnv.Nvram[i].DataSize);
+      }
+      *DataSize = gEnv.Nvram[i].DataSize;
+      return EFI_SUCCESS;
+    }
+  }
+  return EFI_NOT_FOUND;
+}
+
+static EFI_BOOT_SERVICES     gMockBS;
+static EFI_RUNTIME_SERVICES  gMockRT;
+static EFI_SYSTEM_TABLE      gMockST;
+
+static MOCK_PCI_DEV *
+AddMockPciDev (UINTN Bus, UINTN Dev, UINTN Func, UINT16 Vid, UINT16 Did)
+{
+  assert (gEnv.PciCount < MAX_PCI_DEVS);
+  MOCK_PCI_DEV *D = &gEnv.PciDevs[gEnv.PciCount++];
+  memset (D, 0, sizeof (*D));
+  D->Seg  = 0;
+  D->Bus  = Bus;
+  D->Dev  = Dev;
+  D->Func = Func;
+  SetCfg16 (D, 0x00, Vid);
+  SetCfg16 (D, 0x02, Did);
+  SetCfg16 (D, 0x04, 0x0006U); // MSE + BME
+  SetCfg16 (D, 0x06, 0x0010U); // Capabilities List present
+  D->Cfg[0x08] = 0x01U;
+  D->Cfg[0x0E] = 0x00U;        // Type 0 endpoint
+  SetCfg16 (D, 0x2C, Vid);
+  SetCfg16 (D, 0x2E, Did);
+
+  // PM cap at 0x40 -> next 0x50; PCIe cap at 0x50 -> next 0x00
+  D->Cfg[0x34] = 0x40U;
+  D->Cfg[0x40] = 0x01U; // PM CapID
+  D->Cfg[0x41] = 0x50U; // Next
+  SetCfg16 (D, 0x44, 0x0008U); // D0, NoSoftReset=1
+
+  D->Cfg[0x50] = 0x10U; // PCIe CapID
+  D->Cfg[0x51] = 0x00U; // End
+  SetCfg32 (D, 0x54, (1U << 28)); // DevCap: FLR capable
+  SetCfg16 (D, 0x58, 0x0010U);    // DevCtl
+
+  // 64-bit BAR4 placed above 4 GB (0x00000040_00000000)
+  SetCfg32 (D, 0x20, 0x00000004U);
+  SetCfg32 (D, 0x24, 0x00000040U);
+
+  D->InboxCtrl  = APPLE_T2_SEPM_INBOX_EMPTY_BIT;
+  D->OutboxCtrl = 0x00000000U;
+  D->StatusReg  = 0x00000001U;
+  D->AkfCtrl0   = 0x00000000U;
+  D->AkfCtrl1   = 0x00000001U;
+
+  D->Proto.Mem.Read    = MockPciMemRead;
+  D->Proto.Mem.Write   = MockPciMemWrite;
+  D->Proto.Pci.Read    = MockPciCfgRead;
+  D->Proto.Pci.Write   = MockPciCfgWrite;
+  D->Proto.GetLocation = MockPciGetLocation;
+  return D;
+}
+
+static void
+AddMockNvram (const EFI_GUID *Guid, const CHAR16 *Name, const void *Data, UINTN Size, BOOLEAN Sensitive)
+{
+  assert (gEnv.NvramCount < MAX_NVRAM_ITEMS);
+  MOCK_NVRAM_ITEM *Item = &gEnv.Nvram[gEnv.NvramCount++];
+  Item->Guid        = *Guid;
+  UINTN Len         = Str16Len (Name);
+  assert (Len < 64);
+  memcpy (Item->Name, Name, (Len + 1U) * sizeof (CHAR16));
+  Item->Attrs       = 0x07U;
+  assert (Size <= sizeof (Item->Data));
+  memcpy (Item->Data, Data, Size);
+  Item->DataSize    = Size;
+  Item->IsSensitive = Sensitive;
+}
+
+static void
+ResetEnv (const CHAR16 *LoadOptions)
+{
+  memset (&gEnv, 0, sizeof (gEnv));
+
+  gEnv.HasSysInfo     = TRUE;
+  gEnv.IsGibraltar    = TRUE;
+  gEnv.HasGebk        = TRUE;
+  gEnv.GebkNonZero    = TRUE;
+  gEnv.HasSmcIo       = TRUE;
+  gEnv.SmcHbkpNonZero = TRUE;
+  gEnv.SmcMssd        = -60;
+  gEnv.SmcMssp        = 0x03;
+  gEnv.SmcEfbs        = 0x01;
+  gEnv.HasRtcRam      = TRUE;
+  gEnv.RtcWlf[0]      = 0x01;
+  gEnv.RtcWlf[1]      = 0x40;
+  gEnv.RtcWlf[2]      = 0x1E;
+  gEnv.RtcWlf[3]      = 0x00;
+  gEnv.HasDebugLog    = TRUE;
+  gEnv.HasEsp         = TRUE;
+  gEnv.HasTime        = TRUE;
+  gEnv.Now.Year       = 2026;
+  gEnv.Now.Month      = 12;
+  gEnv.Now.Day        = 17;
+  gEnv.Now.Hour       = 5;
+  gEnv.Now.Minute     = 30;
+  gEnv.Now.Second     = 45;
+
+  gEnv.LoadedImage.DeviceHandle = (EFI_HANDLE)0xE500;
+  if (LoadOptions != NULL) {
+    UINTN Len = Str16Len (LoadOptions);
+    gEnv.LoadedImage.LoadOptions     = (VOID *)(uintptr_t)LoadOptions;
+    gEnv.LoadedImage.LoadOptionsSize = (UINT32)((Len + 1U) * sizeof (CHAR16));
+  }
+
+  memset (&gMockRootDir, 0, sizeof (gMockRootDir));
+  memset (&gMockEfiDir, 0, sizeof (gMockEfiDir));
+  memset (&gMockExistingFile, 0, sizeof (gMockExistingFile));
+  memset (&gMockReportFile, 0, sizeof (gMockReportFile));
+
+  gMockRootDir.Open        = MockRootOpen;
+  gMockRootDir.Close       = MockFileClose;
+  gMockEfiDir.Open         = MockEfiDirOpen;
+  gMockEfiDir.Close        = MockFileClose;
+  gMockExistingFile.Delete = MockFileDelete;
+  gMockExistingFile.Close  = MockFileClose;
+  gMockReportFile.Write    = MockFileWrite;
+  gMockReportFile.Flush    = MockFileFlush;
+  gMockReportFile.Close    = MockFileClose;
+
+  memset (&gMockBS, 0, sizeof (gMockBS));
+  memset (&gMockRT, 0, sizeof (gMockRT));
+  memset (&gMockST, 0, sizeof (gMockST));
+
+  gMockBS.AllocatePool       = MockAllocatePool;
+  gMockBS.FreePool           = MockFreePool;
+  gMockBS.LocateProtocol     = MockLocateProtocol;
+  gMockBS.LocateHandleBuffer = MockLocateHandleBuffer;
+  gMockBS.HandleProtocol     = MockHandleProtocol;
+  gMockBS.WaitForEvent       = MockWaitForEvent;
+  gMockBS.Stall              = MockStall;
+
+  gMockRT.GetTime             = MockGetTime;
+  gMockRT.GetVariable         = MockGetVariable;
+  gMockRT.GetNextVariableName = MockGetNextVariableName;
+
+  gMockST.ConIn  = &gMockConIn;
+  gMockST.ConOut = &gMockConOut;
+
+  gBS = &gMockBS;
+  gRT = &gMockRT;
+  gST = &gMockST;
+}
+
+static void
+test_parse_load_options (void)
+{
+  T2_SEP_DIAG_CONFIG Cfg;
+
+  T2SepDiagParseLoadOptions (NULL, 0, &Cfg);
+  assert (Cfg.ActionMask == 0 && !Cfg.DryRun && !Cfg.NoFile && !Cfg.NoPause && !Cfg.Verbose);
+
+  const CHAR16 Opts1[] = L"T2SepDiag.efi  --DRAIN-SEP  --No-File  --NO-PAUSE  -V  --unknown";
+  T2SepDiagParseLoadOptions (Opts1, sizeof (Opts1), &Cfg);
+  assert (Cfg.ActionMask == T2_SEP_ACTION_DRAIN);
+  assert (!Cfg.DryRun && Cfg.NoFile && Cfg.NoPause && Cfg.Verbose);
+
+  const CHAR16 Opts2[] = L"--flr-sep --rearm-sep --dry-run --verbose";
+  T2SepDiagParseLoadOptions (Opts2, sizeof (Opts2), &Cfg);
+  assert (Cfg.ActionMask == (T2_SEP_ACTION_FLR | T2_SEP_ACTION_REARM));
+  assert (Cfg.DryRun && !Cfg.NoFile && !Cfg.NoPause && Cfg.Verbose);
+
+  // Unterminated bounded slice ("--no-pause")
+  const CHAR16 Opts3[10] = { L'-', L'-', L'n', L'o', L'-', L'p', L'a', L'u', L's', L'e' };
+  T2SepDiagParseLoadOptions (Opts3, sizeof (Opts3), &Cfg);
+  assert (Cfg.NoPause && Cfg.ActionMask == 0);
+
+  printf ("PASS: test_parse_load_options\n");
+}
+
+static void
+test_redaction_rules (void)
+{
+  // Diagnostic variables MUST NOT be redacted
+  assert (!T2SepDiagShouldRedactVar (L"boot-args"));
+  assert (!T2SepDiagShouldRedactVar (L"csr-active-config"));
+  assert (!T2SepDiagShouldRedactVar (L"AppleSecureBootPolicy"));
+  assert (!T2SepDiagShouldRedactVar (L"AppleFailedBootPolicy"));
+  assert (!T2SepDiagShouldRedactVar (L"AppleFailedBootVolumeUUID"));
+  assert (!T2SepDiagShouldRedactVar (L"HardwareModel"));
+  assert (!T2SepDiagShouldRedactVar (L"HW_BOOT_DATA"));
+  assert (!T2SepDiagShouldRedactVar (L"ApBoardID"));
+  assert (!T2SepDiagShouldRedactVar (L"ApChipID"));
+  assert (!T2SepDiagShouldRedactVar (L"CertificateEpoch"));
+  assert (!T2SepDiagShouldRedactVar (L"prev-lang:kbd"));
+  assert (!T2SepDiagShouldRedactVar (L"recovery-boot-mode"));
+  assert (!T2SepDiagShouldRedactVar (L"BootOrder"));
+  assert (!T2SepDiagShouldRedactVar (L"opencore-version"));
+  assert (!T2SepDiagShouldRedactVar (L"ignition-blob"));
+  assert (!T2SepDiagShouldRedactVar (L"SystemAudioVolume"));
+
+  // Personal / auth / hardware-ID / key variables MUST be redacted
+  assert (T2SepDiagShouldRedactVar (L"fmm-computer-name"));
+  assert (T2SepDiagShouldRedactVar (L"fmm-mobileme-token-FMM"));
+  assert (T2SepDiagShouldRedactVar (L"fmm-mobileme-token-FMM-BridgeHasAccount"));
+  assert (T2SepDiagShouldRedactVar (L"bluetoothExternalDongleFailed"));
+  assert (T2SepDiagShouldRedactVar (L"bluetoothInternalControllerInfo"));
+  assert (T2SepDiagShouldRedactVar (L"good-samaritan-message"));
+  assert (T2SepDiagShouldRedactVar (L"IDInstallerDataV2"));
+  assert (T2SepDiagShouldRedactVar (L"ApECID"));
+  assert (T2SepDiagShouldRedactVar (L"boot-info-payload"));
+  assert (T2SepDiagShouldRedactVar (L"HBKP"));
+  assert (T2SepDiagShouldRedactVar (L"LocationServicesEnabled"));
+  assert (T2SepDiagShouldRedactVar (L"efi-login-state"));
+  assert (T2SepDiagShouldRedactVar (L"RecoveryKey"));
+  assert (T2SepDiagShouldRedactVar (L"SystemSerialNumber"));
+  assert (T2SepDiagShouldRedactVar (L"MLB"));
+  assert (T2SepDiagShouldRedactVar (L"ROM"));
+  assert (T2SepDiagShouldRedactVar (NULL));
+  assert (T2SepDiagShouldRedactVar (L""));
+
+  printf ("PASS: test_redaction_rules\n");
+}
+
+static void
+test_non_t2_rejected (void)
+{
+  ResetEnv (L"--no-pause");
+  gEnv.IsGibraltar = FALSE;
+  AddMockPciDev (0x01, 0x00, 0x02, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_SEPM);
+
+  EFI_STATUS St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_UNSUPPORTED);
+  assert (gEnv.NvramCalls == 0);
+  assert (gEnv.FsOpenCalls == 0);
+  assert (gEnv.PciDevs[0].Bar4ReadCalls == 0);
+  assert (gEnv.PoolAllocCount == gEnv.PoolFreeCount);
+
+  ResetEnv (L"--no-pause");
+  gEnv.HasSysInfo = FALSE;
+  St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_UNSUPPORTED);
+
+  printf ("PASS: test_non_t2_rejected\n");
+}
+
+static void
+test_dry_run_touches_nothing (void)
+{
+  ResetEnv (L"--dry-run --flr-sep --rearm-sep");
+  MOCK_PCI_DEV *Sepm = AddMockPciDev (0x01, 0x00, 0x02, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_SEPM);
+
+  EFI_STATUS St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_SUCCESS);
+  assert (gEnv.NvramCalls == 0);
+  assert (gEnv.FsOpenCalls == 0);
+  assert (Sepm->Bar4ReadCalls == 0);
+  assert (Sepm->Bar4WriteCalls == 0);
+  assert (Sepm->PciWriteCalls == 0);
+  assert (gEnv.WaitForEventCalls == 0);
+  assert (strstr (gEnv.ConsoleBuf, "dry-run") != NULL);
+
+  printf ("PASS: test_dry_run_touches_nothing\n");
+}
+
+static void
+test_readonly_snapshot_and_esp_file (void)
+{
+  ResetEnv (L"--no-pause");
+  gEnv.ForceSmallNameRetryOnce = TRUE;
+
+  // Non-Apple device (should be skipped) + ANS2 + SEPM with pending inbox msg
+  AddMockPciDev (0x00, 0x02, 0x00, 0x8086U, 0x3E9BU);
+  AddMockPciDev (0x01, 0x00, 0x00, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_ANS2);
+  MOCK_PCI_DEV *Sepm = AddMockPciDev (0x01, 0x00, 0x02, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_SEPM);
+  Sepm->FifoCount  = 1;
+  Sepm->Fifo[0][0] = 0x11223344U;
+  Sepm->Fifo[0][1] = 0x55667788U;
+  Sepm->Fifo[0][2] = 0x99AABBCCU;
+  Sepm->Fifo[0][3] = 0xDDEEFF00U;
+
+  const char BootArgs[] = "debug=0x100";
+  const char SecretTok[] = "SUPER_SECRET_TOKEN";
+  const UINT8 SbPol[1] = { 0x01 };
+  const UINT8 FbPol[1] = { 0x02 };
+  const UINT8 Ecid[8]  = { 0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE };
+  const char OcVer[]   = "REL-109-2026-12-01";
+
+  AddMockNvram (&kAppleBootGuid, L"boot-args", BootArgs, sizeof (BootArgs), FALSE);
+  AddMockNvram (&kAppleBootGuid, L"fmm-mobileme-token-FMM", SecretTok, sizeof (SecretTok) - 1U, TRUE);
+  AddMockNvram (&kAppleSecureBootGuid, L"AppleSecureBootPolicy", SbPol, sizeof (SbPol), FALSE);
+  AddMockNvram (&kAppleSecureBootGuid, L"ApECID", Ecid, sizeof (Ecid), TRUE);
+  AddMockNvram (&kAppleFailedBootGuid, L"AppleFailedBootPolicy", FbPol, sizeof (FbPol), FALSE);
+  AddMockNvram (&kOpenCoreGuid, L"opencore-version", OcVer, sizeof (OcVer), FALSE);
+
+  EFI_STATUS St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_SUCCESS);
+
+  // Zero mutations and FIFO must NOT be popped in read-only mode
+  assert (Sepm->PciWriteCalls == 0);
+  assert (Sepm->Bar4WriteCalls == 0);
+  assert (Sepm->Bar4MsgReadCalls == 0);
+  assert (Sepm->FifoHead == 0);
+  assert (gEnv.DidSmallNameRetry);
+  assert (gEnv.SensitivePayloadReadViolations == 0);
+  assert (gEnv.PoolAllocCount == gEnv.PoolFreeCount);
+
+  assert (Str16Eq (gEnv.SavedFileName, L"T2SepDiag-20261217-053045.txt"));
+  assert (strstr (gEnv.SavedReport, "Mode: READ-ONLY") != NULL);
+  assert (strstr (gEnv.SavedReport, "EB.WL.WLF (0xB0..0xB3): 01 40 1E 00") != NULL);
+  assert (strstr (gEnv.SavedReport, "signed=-60") != NULL);
+  assert (strstr (gEnv.SavedReport, "nonzero (redacted)") != NULL);
+  assert (strstr (gEnv.SavedReport, "AB AB") == NULL);
+  assert (strstr (gEnv.SavedReport, "CD CD") == NULL);
+  assert (strstr (gEnv.SavedReport, "8086:3E9B") == NULL);
+  assert (strstr (gEnv.SavedReport, "[106B:2005] ANS2") != NULL);
+  assert (strstr (gEnv.SavedReport, "[106B:1802] SEPM") != NULL);
+  assert (strstr (gEnv.SavedReport, "(PENDING)") != NULL);
+  assert (strstr (gEnv.SavedReport, "boot-args") != NULL);
+  assert (strstr (gEnv.SavedReport, "\"debug=0x100\"") != NULL);
+  assert (strstr (gEnv.SavedReport, "(AppleSecureBoot):AppleSecureBootPolicy") != NULL);
+  assert (strstr (gEnv.SavedReport, "(OpenCore):opencore-version") != NULL);
+  assert (strstr (gEnv.SavedReport, "[REDACTED 18 bytes]") != NULL);
+  assert (strstr (gEnv.SavedReport, "[REDACTED 8 bytes]") != NULL);
+  assert (strstr (gEnv.SavedReport, "SUPER_SECRET_TOKEN") == NULL);
+  assert (strstr (gEnv.SavedReport, "DE AD BE EF") == NULL);
+
+  printf ("PASS: test_readonly_snapshot_and_esp_file\n");
+}
+
+static void
+test_bar4_safety_guards_and_cap_cycle (void)
+{
+  // Case A: Memory Space Enable OFF + cyclic PCI capabilities chain
+  ResetEnv (L"--drain-sep --no-file --no-pause");
+  MOCK_PCI_DEV *Sepm = AddMockPciDev (0x01, 0x00, 0x02, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_SEPM);
+  SetCfg16 (Sepm, 0x04, 0x0000U); // MSE off
+  Sepm->Cfg[0x51] = 0x40U;        // Introduce 0x40 -> 0x50 -> 0x40 cap cycle
+
+  EFI_STATUS St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_SUCCESS);
+  assert (Sepm->Bar4ReadCalls == 0);
+  assert (Sepm->Bar4WriteCalls == 0);
+  assert (strstr (gEnv.ConsoleBuf, "unavailable") != NULL);
+
+  // Case B: BAR4 returns 0xFFFFFFFF (ALL_ONES) -> --rearm-sep MUST NOT write
+  ResetEnv (L"--rearm-sep --no-file --no-pause");
+  Sepm = AddMockPciDev (0x01, 0x00, 0x02, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_SEPM);
+  Sepm->Bar4AllOnes = TRUE;
+
+  St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_SUCCESS);
+  assert (Sepm->Bar4WriteCalls == 0);
+  assert (Sepm->Bar4MsgReadCalls == 0);
+  assert (strstr (gEnv.ConsoleBuf, "ALL_ONES") != NULL);
+  assert (gEnv.PoolAllocCount == gEnv.PoolFreeCount);
+
+  printf ("PASS: test_bar4_safety_guards_and_cap_cycle\n");
+}
+
+static void
+test_experimental_drain_sep_and_cap (void)
+{
+  // Case A: 2 pending messages -> drained cleanly
+  ResetEnv (L"--drain-sep --no-pause");
+  MOCK_PCI_DEV *Sepm = AddMockPciDev (0x01, 0x00, 0x02, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_SEPM);
+  Sepm->FifoCount  = 2;
+  Sepm->Fifo[0][0] = 0x01020304U;
+  Sepm->Fifo[0][3] = 0xAABBCCDDU;
+  Sepm->Fifo[1][0] = 0x11112222U;
+  Sepm->Fifo[1][3] = 0x33334444U;
+
+  EFI_STATUS St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_SUCCESS);
+  assert (Sepm->FifoHead == 2);
+  assert (Sepm->Bar4MsgReadCalls == 8); // 2 messages * 4 dwords
+  assert (Sepm->Bar4WriteCalls == 0);
+  assert (strstr (gEnv.SavedReport, "[drain #1] 0x01020304") != NULL);
+  assert (strstr (gEnv.SavedReport, "[drain #2] 0x11112222") != NULL);
+  assert (strstr (gEnv.SavedReport, "SEPM BAR4 (AFTER): INBOX_CTRL=0x00020000(empty)") != NULL);
+
+  // Case B: Stuck hardware inbox never clears -> capped at T2_SEP_DIAG_MAX_DRAIN_MSGS (64)
+  ResetEnv (L"--drain-sep --no-file --no-pause");
+  Sepm = AddMockPciDev (0x01, 0x00, 0x02, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_SEPM);
+  Sepm->StuckInboxNotEmpty = TRUE;
+
+  St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_SUCCESS);
+  assert (Sepm->Bar4MsgReadCalls == (int)(T2_SEP_DIAG_MAX_DRAIN_MSGS * 4U));
+  assert (gEnv.PoolAllocCount == gEnv.PoolFreeCount);
+
+  printf ("PASS: test_experimental_drain_sep_and_cap\n");
+}
+
+static void
+test_experimental_rearm_sep (void)
+{
+  ResetEnv (L"--rearm-sep --no-pause");
+  MOCK_PCI_DEV *Sepm = AddMockPciDev (0x01, 0x00, 0x02, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_SEPM);
+  Sepm->FifoCount  = 1;
+  Sepm->Fifo[0][0] = 0xCAFEBABEU;
+  Sepm->AkfCtrl0   = 0x99U;
+  Sepm->AkfCtrl1   = 0x00U;
+
+  EFI_STATUS St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_SUCCESS);
+  assert (Sepm->IntDisable == APPLE_T2_SEPM_INT_MASK);
+  assert (Sepm->AkfCtrl0 == 0U);
+  assert (Sepm->AkfCtrl1 == 1U);
+  assert (Sepm->IntEnable == APPLE_T2_SEPM_INT_MASK);
+  assert (gEnv.TotalStallUs == 50000ULL);
+
+  // Verify exact ordering: INT_DISABLE -> drain pop -> AKF0 -> AKF1 -> INT_ENABLE
+  assert (gEnv.MmioTraceCount == 5);
+  assert (strcmp (gEnv.MmioTrace[0], "mmio:int_disable") == 0);
+  assert (strcmp (gEnv.MmioTrace[1], "mmio:pop_msg") == 0);
+  assert (strcmp (gEnv.MmioTrace[2], "mmio:akf0") == 0);
+  assert (strcmp (gEnv.MmioTrace[3], "mmio:akf1") == 0);
+  assert (strcmp (gEnv.MmioTrace[4], "mmio:int_enable") == 0);
+
+  printf ("PASS: test_experimental_rearm_sep\n");
+}
+
+static void
+test_experimental_flr_sep (void)
+{
+  // Case A: FLR capable, clears 64-bit BAR4 above 4GB + Command, 2 CRS polls before recovery
+  ResetEnv (L"--flr-sep --no-pause");
+  MOCK_PCI_DEV *Sepm = AddMockPciDev (0x01, 0x00, 0x02, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_SEPM);
+  Sepm->SimulateFlrClear = TRUE;
+  Sepm->FlrCrsPollsLeft  = 2;
+
+  EFI_STATUS St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_SUCCESS);
+  assert (gEnv.MmioTraceCount == 1 && strcmp (gEnv.MmioTrace[0], "pci:flr") == 0);
+  assert (GetCfg16 (Sepm, 0x04) == 0x0006U);      // Command restored
+  assert (GetCfg32 (Sepm, 0x20) == 0x00000004U);  // 64-bit BAR4 low restored
+  assert (GetCfg32 (Sepm, 0x24) == 0x00000040U);  // 64-bit BAR4 high restored!
+  assert (gEnv.TotalStallUs == 150000ULL + 2ULL * 50000ULL + 10000ULL);
+  assert (strstr (gEnv.SavedReport, "Issued PCIe FLR") != NULL);
+
+  // Case B: FLR not advertised in DevCap -> skipped safely
+  ResetEnv (L"--flr-sep --no-file --no-pause");
+  Sepm = AddMockPciDev (0x01, 0x00, 0x02, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_SEPM);
+  SetCfg32 (Sepm, 0x54, 0x00000000U); // Clear FLR capability bit 28
+
+  St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_SUCCESS);
+  assert (Sepm->PciWriteCalls == 0);
+  assert (strstr (gEnv.ConsoleBuf, "unsupported by PCIe DevCap") != NULL);
+
+  printf ("PASS: test_experimental_flr_sep\n");
+}
+
+static void
+test_fallback_filename_verbose_and_pause (void)
+{
+  // Fallback filename when GetTime fails + deletes stale file + pauses for key + verbose debug log
+  ResetEnv (L"--verbose");
+  gEnv.HasTime         = FALSE;
+  gEnv.PreExistingFile = TRUE;
+  AddMockPciDev (0x01, 0x00, 0x02, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_SEPM);
+
+  EFI_STATUS St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_SUCCESS);
+  assert (Str16Eq (gEnv.SavedFileName, L"T2SepDiag.txt"));
+  assert (gEnv.DeletedExistingCount == 1);
+  assert (gEnv.DebugLogPrints > 0);
+  assert (gEnv.ConInResetCalls == 1);
+  assert (gEnv.WaitForEventCalls == 1);
+  assert (gEnv.ReadKeyCalls == 1);
+  assert (gEnv.PoolAllocCount == gEnv.PoolFreeCount);
+
+  printf ("PASS: test_fallback_filename_verbose_and_pause\n");
+}
+
+int
+main (void)
+{
+  test_parse_load_options ();
+  test_redaction_rules ();
+  test_non_t2_rejected ();
+  test_dry_run_touches_nothing ();
+  test_readonly_snapshot_and_esp_file ();
+  test_bar4_safety_guards_and_cap_cycle ();
+  test_experimental_drain_sep_and_cap ();
+  test_experimental_rearm_sep ();
+  test_experimental_flr_sep ();
+  test_fallback_filename_verbose_and_pause ();
+  printf ("All T2SepDiag host unit tests passed.\n");
+  return 0;
+}

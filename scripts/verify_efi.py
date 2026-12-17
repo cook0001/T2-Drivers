@@ -12,9 +12,15 @@ from pathlib import Path
 IMAGE_FILE_MACHINE_AMD64 = 0x8664
 IMAGE_FILE_RELOCS_STRIPPED = 0x0001
 PE32_PLUS_MAGIC = 0x020B
+EFI_APPLICATION = 10
 EFI_BOOT_SERVICE_DRIVER = 11
 EFI_RUNTIME_DRIVER = 12
 REQUIRED_RUNTIME_ALIGNMENT = 0x1000
+SUBSYSTEM_NAMES = {
+    EFI_APPLICATION: "EFI_APPLICATION",
+    EFI_BOOT_SERVICE_DRIVER: "EFI_BOOT_SERVICE_DRIVER",
+    EFI_RUNTIME_DRIVER: "EFI_RUNTIME_DRIVER",
+}
 
 
 def parse_pe_info(path: Path) -> dict[str, object]:
@@ -42,8 +48,8 @@ def parse_pe_info(path: Path) -> dict[str, object]:
 
     section_align, file_align = struct.unpack_from("<II", data, opt_off + 32)
     subsystem = struct.unpack_from("<H", data, opt_off + 68)[0]
-    if subsystem not in (EFI_BOOT_SERVICE_DRIVER, EFI_RUNTIME_DRIVER):
-        raise ValueError(f"{path.name}: unexpected PE subsystem {subsystem} (expected 11 or 12)")
+    if subsystem not in SUBSYSTEM_NAMES:
+        raise ValueError(f"{path.name}: unexpected PE subsystem {subsystem} (expected 10, 11, or 12)")
 
     num_rva_and_sizes = struct.unpack_from("<I", data, opt_off + 108)[0]
     reloc_rva, reloc_size = (0, 0)
@@ -76,7 +82,7 @@ def parse_pe_info(path: Path) -> dict[str, object]:
         "name": path.name,
         "size": len(data),
         "subsystem": subsystem,
-        "subsystem_name": "EFI_RUNTIME_DRIVER" if subsystem == EFI_RUNTIME_DRIVER else "EFI_BOOT_SERVICE_DRIVER",
+        "subsystem_name": SUBSYSTEM_NAMES[subsystem],
         "section_align": section_align,
         "file_align": file_align,
         "reloc_size": reloc_size,
