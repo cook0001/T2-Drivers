@@ -130,6 +130,10 @@ GitHub Actions workflows:
 - `workflow-lint.yml`: `actionlint`, `zizmor`, and issue-template YAML validation.
 - `needs-logs-reply.yml`: Posts PatchCraft Diagnostics private encrypted upload instructions when an issue or PR is labeled `needs-logs`.
 
+## Support
+
+Optional support is welcome via [GitHub Sponsors](https://github.com/sponsors/cook0001) or [Ko-fi](https://ko-fi.com/patchcraft).
+
 ## Legal & Disclaimers
 
 ### Experimental Status & No Drop-In Replacement
