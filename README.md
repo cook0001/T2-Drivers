@@ -84,11 +84,13 @@ Place `T2SepDiag.efi` in `EFI/OC/Tools/` and add an entry under `Misc -> Tools` 
   <key>Path</key>
   <string>T2SepDiag.efi</string>
   <key>RealPath</key>
-  <false/>
+  <true/>
   <key>TextMode</key>
   <true/>
 </dict>
 ```
+
+Setting `RealPath` to `true` passes the launch ESP handle directly; if `RealPath` is `false`, `T2SepDiag.efi` automatically scans mounted FAT ESPs (preferring the volume containing `\EFI\OC\Tools\T2SepDiag.efi`).
 
 Optional `Arguments` flags (leave empty for read-only snapshot):
 

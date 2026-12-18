@@ -23,15 +23,19 @@ typedef struct {
 } T2_REPORT_BUF;
 
 typedef struct {
-  BOOLEAN  Valid;
-  BOOLEAN  AllOnes;
-  UINT32   InboxCtrl;
-  UINT32   OutboxCtrl;
-  UINT32   Status;
-  UINT32   IntDisable;
-  UINT32   IntEnable;
-  UINT32   AkfCtrl0;
-  UINT32   AkfCtrl1;
+  BOOLEAN     Valid;
+  BOOLEAN     AllOnes;
+  BOOLEAN     Bar4Assigned;
+  UINT8       BarIndex;
+  UINT64      Bar4Addr;
+  EFI_STATUS  ReadStatus;
+  UINT32      InboxCtrl;
+  UINT32      OutboxCtrl;
+  UINT32      Status;
+  UINT32      IntDisable;
+  UINT32      IntEnable;
+  UINT32      AkfCtrl0;
+  UINT32      AkfCtrl1;
 } T2_SEPM_BAR4_STATE;
 
 typedef struct {
@@ -854,13 +858,16 @@ T2ReadPciInfo (
 
 STATIC
 BOOLEAN
-T2SepBar4Accessible (
-  IN CONST T2_PCI_INFO  *Info
+T2DecodeSepmBar4Addr (
+  IN  CONST T2_PCI_INFO  *Info,
+  OUT UINT64             *OutAddr
   )
 {
   UINT32   Bar4Low;
   BOOLEAN  Is64Bit;
+  UINT64   Addr;
 
+  *OutAddr = 0;
   if ((Info->Command & 0x0002U) == 0) {
     return FALSE;
   }
@@ -872,10 +879,61 @@ T2SepBar4Accessible (
   }
 
   Is64Bit = ((Bar4Low & 0x00000006U) == 0x00000004U);
-  if ((Bar4Low & ~0x0000000FU) != 0) {
-    return TRUE;
+  Addr    = (UINT64)(Bar4Low & ~0x0000000FU);
+  if (Is64Bit) {
+    Addr |= ((UINT64)Info->Bar[APPLE_T2_SEPM_BAR_INDEX + 1] << 32);
   }
-  return Is64Bit && Info->Bar[APPLE_T2_SEPM_BAR_INDEX + 1] != 0;
+
+  *OutAddr = Addr;
+  return Addr != 0;
+}
+
+STATIC
+UINT8
+T2FindSepmBarIndex (
+  IN EFI_PCI_IO_PROTOCOL  *PciIo,
+  IN UINT64               Bar4Addr
+  )
+{
+  // Probe canonical BAR4 index first, then 0..5 to handle UEFI implementations
+  // that pack 64-bit BARs into sequential PciIo BarIndex slots (e.g. 0, 1, 2).
+  STATIC CONST UINT8  kOrder[6] = { APPLE_T2_SEPM_BAR_INDEX, 0, 1, 2, 3, 5 };
+  UINTN               Pos;
+
+  if (PciIo == NULL || PciIo->GetBarAttributes == NULL || gBS == NULL || gBS->FreePool == NULL) {
+    return APPLE_T2_SEPM_BAR_INDEX;
+  }
+
+  for (Pos = 0; Pos < sizeof (kOrder) / sizeof (kOrder[0]); ++Pos) {
+    UINT8       Idx;
+    VOID        *Resources;
+    EFI_STATUS  Status;
+
+    Idx       = kOrder[Pos];
+    Resources = NULL;
+    Status    = PciIo->GetBarAttributes (PciIo, Idx, NULL, &Resources);
+    if (!EFI_ERROR (Status) && Resources != NULL) {
+      CONST UINT8  *Desc = (CONST UINT8 *)Resources;
+      // ACPI 2.0 QWORD Address Space Descriptor: tag 0x8A, len >= 43, ResType 0 (Memory).
+      if (Desc[0] == 0x8AU) {
+        UINT16  DescLen = (UINT16)((UINT16)Desc[1] | ((UINT16)Desc[2] << 8));
+        if (DescLen >= 43U && Desc[3] == 0x00U) {
+          UINT64  AddrMin = 0;
+          UINT64  AddrLen = 0;
+
+          CopyMem (&AddrMin, &Desc[14], sizeof (AddrMin));
+          CopyMem (&AddrLen, &Desc[38], sizeof (AddrLen));
+          if (AddrMin == Bar4Addr && AddrLen >= (APPLE_T2_SEPM_REG_AKF_CTRL1 + 4ULL)) {
+            gBS->FreePool (Resources);
+            return Idx;
+          }
+        }
+      }
+      gBS->FreePool (Resources);
+    }
+  }
+
+  return APPLE_T2_SEPM_BAR_INDEX;
 }
 
 STATIC
@@ -889,26 +947,35 @@ T2ReadSepmBar4 (
   EFI_STATUS  S1;
   EFI_STATUS  S2;
   EFI_STATUS  S3;
+  UINT8       BarIdx;
 
   ZeroMem (State, sizeof (*State));
+  State->BarIndex     = APPLE_T2_SEPM_BAR_INDEX;
+  State->Bar4Assigned = T2DecodeSepmBar4Addr (Info, &State->Bar4Addr);
 
-  if (PciIo == NULL || PciIo->Mem.Read == NULL || !T2SepBar4Accessible (Info)) {
+  if (PciIo == NULL || PciIo->Mem.Read == NULL || !State->Bar4Assigned) {
+    State->ReadStatus = EFI_NOT_READY;
     return;
   }
 
-  S1 = PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_INBOX_CTRL, 1, &State->InboxCtrl);
-  S2 = PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_OUTBOX_CTRL, 1, &State->OutboxCtrl);
-  S3 = PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_STATUS, 1, &State->Status);
-  (VOID)PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_INT_DISABLE, 1, &State->IntDisable);
-  (VOID)PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_INT_ENABLE, 1, &State->IntEnable);
-  (VOID)PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_AKF_CTRL0, 1, &State->AkfCtrl0);
-  (VOID)PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_AKF_CTRL1, 1, &State->AkfCtrl1);
+  BarIdx          = T2FindSepmBarIndex (PciIo, State->Bar4Addr);
+  State->BarIndex = BarIdx;
+
+  S1 = PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, BarIdx, APPLE_T2_SEPM_REG_INBOX_CTRL, 1, &State->InboxCtrl);
+  S2 = PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, BarIdx, APPLE_T2_SEPM_REG_OUTBOX_CTRL, 1, &State->OutboxCtrl);
+  S3 = PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, BarIdx, APPLE_T2_SEPM_REG_STATUS, 1, &State->Status);
+  (VOID)PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, BarIdx, APPLE_T2_SEPM_REG_INT_DISABLE, 1, &State->IntDisable);
+  (VOID)PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, BarIdx, APPLE_T2_SEPM_REG_INT_ENABLE, 1, &State->IntEnable);
+  (VOID)PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, BarIdx, APPLE_T2_SEPM_REG_AKF_CTRL0, 1, &State->AkfCtrl0);
+  (VOID)PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, BarIdx, APPLE_T2_SEPM_REG_AKF_CTRL1, 1, &State->AkfCtrl1);
 
   if (EFI_ERROR (S1) || EFI_ERROR (S2) || EFI_ERROR (S3)) {
+    State->ReadStatus = EFI_ERROR (S1) ? S1 : (EFI_ERROR (S2) ? S2 : S3);
     return;
   }
 
-  State->Valid = TRUE;
+  State->ReadStatus = EFI_SUCCESS;
+  State->Valid      = TRUE;
   if (State->InboxCtrl == 0xFFFFFFFFU
       && State->OutboxCtrl == 0xFFFFFFFFU
       && State->Status == 0xFFFFFFFFU)
@@ -930,7 +997,17 @@ T2LogSepmBar4 (
   T2BufAppendAscii (Buf, "): ");
 
   if (!State->Valid) {
-    T2BufAppendAscii (Buf, "unavailable (MSE off or BAR4 unassigned)\n");
+    if (!State->Bar4Assigned) {
+      T2BufAppendAscii (Buf, "unavailable (MSE off or BAR4 unassigned)\n");
+    } else {
+      T2BufAppendAscii (Buf, "unavailable (BAR4=0x");
+      T2BufAppendHex (Buf, State->Bar4Addr, 16);
+      T2BufAppendAscii (Buf, " idx=");
+      T2BufAppendDec (Buf, State->BarIndex);
+      T2BufAppendAscii (Buf, " Mem.Read=0x");
+      T2BufAppendHex (Buf, (UINT64)State->ReadStatus, 16);
+      T2BufAppendAscii (Buf, ")\n");
+    }
     return;
   }
 
@@ -962,6 +1039,7 @@ STATIC
 UINTN
 T2DrainSepmInbox (
   IN     EFI_PCI_IO_PROTOCOL  *PciIo,
+  IN     UINT8                BarIndex,
   IN OUT T2_REPORT_BUF        *Report
   )
 {
@@ -976,7 +1054,7 @@ T2DrainSepmInbox (
     Status    = PciIo->Mem.Read (
                              PciIo,
                              EfiPciIoWidthUint32,
-                             APPLE_T2_SEPM_BAR_INDEX,
+                             BarIndex,
                              APPLE_T2_SEPM_REG_INBOX_CTRL,
                              1,
                              &InboxCtrl
@@ -989,10 +1067,10 @@ T2DrainSepmInbox (
     }
 
     ZeroMem (Words, sizeof (Words));
-    (VOID)PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_INBOX_MSG0, 1, &Words[0]);
-    (VOID)PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_INBOX_MSG1, 1, &Words[1]);
-    (VOID)PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_INBOX_MSG2, 1, &Words[2]);
-    (VOID)PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_INBOX_MSG3, 1, &Words[3]);
+    (VOID)PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, BarIndex, APPLE_T2_SEPM_REG_INBOX_MSG0, 1, &Words[0]);
+    (VOID)PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, BarIndex, APPLE_T2_SEPM_REG_INBOX_MSG1, 1, &Words[1]);
+    (VOID)PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, BarIndex, APPLE_T2_SEPM_REG_INBOX_MSG2, 1, &Words[2]);
+    (VOID)PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, BarIndex, APPLE_T2_SEPM_REG_INBOX_MSG3, 1, &Words[3]);
 
     ++Drained;
     T2BufAppendAscii (Report, "  [drain #");
@@ -1161,14 +1239,14 @@ T2RunExperimentalSepActions (
       T2BufAppendAscii (Summary, "Action --rearm-sep: skipped (BAR4 unavailable)\n");
     } else {
       Val = APPLE_T2_SEPM_INT_MASK;
-      (VOID)PciIo->Mem.Write (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_INT_DISABLE, 1, &Val);
-      Drained = T2DrainSepmInbox (PciIo, Report);
+      (VOID)PciIo->Mem.Write (PciIo, EfiPciIoWidthUint32, CurBar4.BarIndex, APPLE_T2_SEPM_REG_INT_DISABLE, 1, &Val);
+      Drained = T2DrainSepmInbox (PciIo, CurBar4.BarIndex, Report);
       Val     = 0U;
-      (VOID)PciIo->Mem.Write (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_AKF_CTRL0, 1, &Val);
+      (VOID)PciIo->Mem.Write (PciIo, EfiPciIoWidthUint32, CurBar4.BarIndex, APPLE_T2_SEPM_REG_AKF_CTRL0, 1, &Val);
       Val     = 1U;
-      (VOID)PciIo->Mem.Write (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_AKF_CTRL1, 1, &Val);
+      (VOID)PciIo->Mem.Write (PciIo, EfiPciIoWidthUint32, CurBar4.BarIndex, APPLE_T2_SEPM_REG_AKF_CTRL1, 1, &Val);
       Val     = APPLE_T2_SEPM_INT_MASK;
-      (VOID)PciIo->Mem.Write (PciIo, EfiPciIoWidthUint32, APPLE_T2_SEPM_BAR_INDEX, APPLE_T2_SEPM_REG_INT_ENABLE, 1, &Val);
+      (VOID)PciIo->Mem.Write (PciIo, EfiPciIoWidthUint32, CurBar4.BarIndex, APPLE_T2_SEPM_REG_INT_ENABLE, 1, &Val);
       if (gBS->Stall != NULL) {
         gBS->Stall (50000U);
       }
@@ -1186,7 +1264,7 @@ T2RunExperimentalSepActions (
       T2BufAppendAscii (Report, "  [--drain-sep] Skipped: BAR4 MMIO unavailable or ALL_ONES\n");
       T2BufAppendAscii (Summary, "Action --drain-sep: skipped (BAR4 unavailable)\n");
     } else {
-      Drained = T2DrainSepmInbox (PciIo, Report);
+      Drained = T2DrainSepmInbox (PciIo, CurBar4.BarIndex, Report);
       T2BufAppendAscii (Report, "  [--drain-sep] Drained ");
       T2BufAppendDec (Report, Drained);
       T2BufAppendAscii (Report, " unread inbox message(s)\n");
@@ -1357,6 +1435,14 @@ T2DumpApplePciAndSepm (
       if (Info.PmCapOff != 0) {
         T2BufAppendAscii (Summary, " PM=D");
         T2BufAppendDec (Summary, (UINT64)(Info.PmCsr & 0x3U));
+      }
+      T2BufAppendChar (Summary, '\n');
+      T2BufAppendAscii (Summary, "  SEPM BARs:");
+      for (BarIdx = 0; BarIdx < 6U; ++BarIdx) {
+        T2BufAppendAscii (Summary, " [");
+        T2BufAppendDec (Summary, BarIdx);
+        T2BufAppendAscii (Summary, "]=0x");
+        T2BufAppendHex (Summary, Info.Bar[BarIdx], 8);
       }
       T2BufAppendChar (Summary, '\n');
       T2LogSepmBar4 (Summary, "BEFORE", &Bar4State);
@@ -1681,9 +1767,83 @@ T2BuildReportFilename (
 }
 
 STATIC
+BOOLEAN
+T2PathExistsReadOnly (
+  IN EFI_FILE_PROTOCOL  *Root,
+  IN CONST CHAR16       *Path
+  )
+{
+  CHAR16             PathBuf[64];
+  UINTN              Idx;
+  EFI_FILE_PROTOCOL  *Probe;
+  EFI_STATUS         Status;
+
+  if (Root == NULL || Root->Open == NULL || Path == NULL) {
+    return FALSE;
+  }
+
+  for (Idx = 0; Idx + 1U < (sizeof (PathBuf) / sizeof (PathBuf[0])) && Path[Idx] != L'\0'; ++Idx) {
+    PathBuf[Idx] = Path[Idx];
+  }
+  PathBuf[Idx] = L'\0';
+
+  Probe  = NULL;
+  Status = Root->Open (Root, &Probe, PathBuf, EFI_FILE_MODE_READ, 0);
+  if (!EFI_ERROR (Status) && Probe != NULL) {
+    if (Probe->Close != NULL) {
+      Probe->Close (Probe);
+    }
+    return TRUE;
+  }
+  return FALSE;
+}
+
+STATIC
+UINTN
+T2ProbeEspPriority (
+  IN EFI_HANDLE  FsHandle
+  )
+{
+  EFI_STATUS                       Status;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
+  EFI_FILE_PROTOCOL                *Root;
+  UINTN                            Priority;
+
+  if (FsHandle == NULL) {
+    return 0;
+  }
+
+  Fs     = NULL;
+  Status = gBS->HandleProtocol (FsHandle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
+  if (EFI_ERROR (Status) || Fs == NULL || Fs->OpenVolume == NULL) {
+    return 0;
+  }
+
+  Root   = NULL;
+  Status = Fs->OpenVolume (Fs, &Root);
+  if (EFI_ERROR (Status) || Root == NULL) {
+    return 0;
+  }
+
+  Priority = 0;
+  if (T2PathExistsReadOnly (Root, L"EFI\\OC\\Tools\\T2SepDiag.efi")) {
+    Priority = 3U;
+  } else if (T2PathExistsReadOnly (Root, L"EFI\\OC\\OpenCore.efi")) {
+    Priority = 2U;
+  } else if (T2PathExistsReadOnly (Root, L"EFI")) {
+    Priority = 1U;
+  }
+
+  if (Root->Close != NULL) {
+    Root->Close (Root);
+  }
+  return Priority;
+}
+
+STATIC
 EFI_STATUS
-T2WriteReportToEsp (
-  IN  EFI_HANDLE           DeviceHandle,
+T2WriteReportToFsHandle (
+  IN  EFI_HANDLE           FsHandle,
   IN  CONST T2_REPORT_BUF  *Report,
   OUT CHAR16               *SavedName,
   IN  UINTN                SavedNameMaxChars
@@ -1698,12 +1858,12 @@ T2WriteReportToEsp (
   CHAR16                           DirName[4];
   UINTN                            Written;
 
-  if (DeviceHandle == NULL || Report->Data == NULL) {
+  if (FsHandle == NULL || Report->Data == NULL) {
     return EFI_UNSUPPORTED;
   }
 
   Fs     = NULL;
-  Status = gBS->HandleProtocol (DeviceHandle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
+  Status = gBS->HandleProtocol (FsHandle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
   if (EFI_ERROR (Status) || Fs == NULL || Fs->OpenVolume == NULL) {
     return EFI_ERROR (Status) ? Status : EFI_UNSUPPORTED;
   }
@@ -1788,6 +1948,80 @@ T2WriteReportToEsp (
   EfiDir->Close (EfiDir);
   Root->Close (Root);
   return Status;
+}
+
+STATIC
+EFI_STATUS
+T2WriteReportToEsp (
+  IN  EFI_HANDLE           DeviceHandle,
+  IN  CONST T2_REPORT_BUF  *Report,
+  OUT CHAR16               *SavedName,
+  IN  UINTN                SavedNameMaxChars
+  )
+{
+  EFI_STATUS  DirectStatus;
+  EFI_STATUS  Status;
+  EFI_STATUS  LastStatus;
+  UINTN       HandleCount;
+  EFI_HANDLE  *Handles;
+  UINTN       TargetPrio;
+  UINTN       Idx;
+
+  if (Report->Data == NULL) {
+    return EFI_UNSUPPORTED;
+  }
+
+  DirectStatus = EFI_UNSUPPORTED;
+  if (DeviceHandle != NULL) {
+    DirectStatus = T2WriteReportToFsHandle (DeviceHandle, Report, SavedName, SavedNameMaxChars);
+    if (!EFI_ERROR (DirectStatus)) {
+      return EFI_SUCCESS;
+    }
+  }
+
+  // OpenCore Misc -> Tools with RealPath = false loads tools from memory, so
+  // LoadedImage->DeviceHandle has no SimpleFileSystem protocol. Fall back to
+  // scanning mounted ESPs, preferring the volume containing T2SepDiag.efi.
+  if (gBS->LocateHandleBuffer == NULL || gBS->FreePool == NULL) {
+    return DirectStatus;
+  }
+
+  HandleCount = 0;
+  Handles     = NULL;
+  Status      = gBS->LocateHandleBuffer (
+                       ByProtocol,
+                       &gEfiSimpleFileSystemProtocolGuid,
+                       NULL,
+                       &HandleCount,
+                       &Handles
+                       );
+  if (EFI_ERROR (Status) || Handles == NULL || HandleCount == 0) {
+    if (Handles != NULL) {
+      gBS->FreePool (Handles);
+    }
+    return DirectStatus;
+  }
+
+  LastStatus = DirectStatus;
+  for (TargetPrio = 3U; TargetPrio >= 1U; --TargetPrio) {
+    for (Idx = 0; Idx < HandleCount; ++Idx) {
+      if (Handles[Idx] == DeviceHandle) {
+        continue;
+      }
+      if (T2ProbeEspPriority (Handles[Idx]) != TargetPrio) {
+        continue;
+      }
+      Status = T2WriteReportToFsHandle (Handles[Idx], Report, SavedName, SavedNameMaxChars);
+      if (!EFI_ERROR (Status)) {
+        gBS->FreePool (Handles);
+        return EFI_SUCCESS;
+      }
+      LastStatus = Status;
+    }
+  }
+
+  gBS->FreePool (Handles);
+  return LastStatus;
 }
 
 STATIC
@@ -1880,7 +2114,7 @@ T2SepDiagEntryPoint (
   T2BufInit (&Report, ReportMem, T2_SEP_DIAG_REPORT_CAPACITY);
   T2BufInit (&Summary, SummaryMem, sizeof (SummaryMem));
 
-  T2BufAppendAscii (&Report, "T2SepDiag v0.1.0 - Apple T2 (Gibraltar) UEFI Diagnostic Report\n");
+  T2BufAppendAscii (&Report, "T2SepDiag v0.1.1 - Apple T2 (Gibraltar) UEFI Diagnostic Report\n");
   T2BufAppendAscii (&Report, "Mode: ");
   if (Config.ActionMask == 0) {
     T2BufAppendAscii (&Report, "READ-ONLY\n");
@@ -1898,7 +2132,7 @@ T2SepDiagEntryPoint (
     T2BufAppendChar (&Report, '\n');
   }
 
-  T2BufAppendAscii (&Summary, "T2SepDiag v0.1.0 (Gibraltar T2)\n");
+  T2BufAppendAscii (&Summary, "T2SepDiag v0.1.1 (Gibraltar T2)\n");
   T2BufAppendAscii (&Summary, (Config.ActionMask == 0) ? "Mode: READ-ONLY\n" : "Mode: EXPERIMENTAL SEP RECOVERY\n");
 
   T2DumpRtcAndSmc (&Report, &Summary);

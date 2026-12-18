@@ -1,4 +1,4 @@
-VERSION  := 0.1.0
+VERSION  := 0.1.1
 EDK2_TAG := edk2-stable202611
 
 ifeq ($(origin CC),default)

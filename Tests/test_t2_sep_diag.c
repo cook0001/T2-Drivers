@@ -42,8 +42,11 @@ typedef struct {
   BOOLEAN SimulateFlrClear;
   int     FlrCrsPollsLeft;
 
-  BOOLEAN Bar4AllOnes;
-  UINT32  InboxCtrl;
+  BOOLEAN    Bar4AllOnes;
+  UINT8      ActiveBarIndex;
+  EFI_STATUS MemReadForceStatus;
+  BOOLEAN    ExposeBarAttributes;
+  UINT32     InboxCtrl;
   UINT32  OutboxCtrl;
   UINT32  StatusReg;
   UINT32  IntDisable;
@@ -101,13 +104,19 @@ typedef struct {
   int              SensitivePayloadReadViolations;
   int              NvramCalls;
 
-  BOOLEAN  HasEsp;
-  BOOLEAN  PreExistingFile;
-  int      DeletedExistingCount;
-  int      FsOpenCalls;
-  CHAR16   SavedFileName[64];
-  char     SavedReport[T2_SEP_DIAG_REPORT_CAPACITY];
-  UINTN    SavedReportSize;
+  BOOLEAN     HasEsp;
+  BOOLEAN     PreExistingFile;
+  int         DeletedExistingCount;
+  int         FsOpenCalls;
+  CHAR16      SavedFileName[64];
+  char        SavedReport[T2_SEP_DIAG_REPORT_CAPACITY];
+  UINTN       SavedReportSize;
+
+  // Fallback ESP enumeration handles (0xE510, 0xE511, 0xE512)
+  int         ExtraEspCount;
+  UINTN       ExtraEspPrio[4];
+  BOOLEAN     ExtraEspReadOnly[4];
+  EFI_HANDLE  LastWrittenEspHandle;
 
   char     ConsoleBuf[T2_SEP_DIAG_REPORT_CAPACITY];
   UINTN    ConsoleLen;
@@ -124,6 +133,9 @@ typedef struct {
 } MOCK_ENV;
 
 static MOCK_ENV gEnv;
+
+static EFI_STATUS EFIAPI MockAllocatePool (EFI_MEMORY_TYPE Type, UINTN Size, VOID **Buffer);
+static EFI_STATUS EFIAPI MockFreePool (VOID *Buffer);
 
 static void
 TraceOp (const char *Entry)
@@ -231,11 +243,50 @@ MockPciCfgWrite (EFI_PCI_IO_PROTOCOL *This, EFI_PCI_IO_PROTOCOL_WIDTH Width, UIN
 }
 
 static EFI_STATUS EFIAPI
+MockPciGetBarAttributes (EFI_PCI_IO_PROTOCOL *This, UINT8 BarIndex, UINT64 *Supports, VOID **Resources)
+{
+  MOCK_PCI_DEV *D = PciDevFromProto (This);
+  assert (D != NULL);
+  if (Supports != NULL) {
+    *Supports = 0;
+  }
+  if (!D->ExposeBarAttributes || BarIndex != D->ActiveBarIndex) {
+    return EFI_UNSUPPORTED;
+  }
+  UINT8 *Desc = NULL;
+  EFI_STATUS St = MockAllocatePool (EfiBootServicesData, 46U, (VOID **)&Desc);
+  if (EFI_ERROR (St)) {
+    return St;
+  }
+  memset (Desc, 0, 46U);
+  Desc[0] = 0x8AU; // ACPI QWORD Address Space Descriptor
+  Desc[1] = 43U;
+  Desc[2] = 0U;
+  Desc[3] = 0x00U; // Memory
+  UINT64 Addr = ((UINT64)GetCfg32 (D, 0x24) << 32) | (UINT64)(GetCfg32 (D, 0x20) & ~0x0FU);
+  UINT64 Len  = 0x10000ULL;
+  memcpy (&Desc[14], &Addr, sizeof (Addr));
+  memcpy (&Desc[38], &Len, sizeof (Len));
+  if (Resources != NULL) {
+    *Resources = Desc;
+  } else {
+    MockFreePool (Desc);
+  }
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI
 MockPciMemRead (EFI_PCI_IO_PROTOCOL *This, EFI_PCI_IO_PROTOCOL_WIDTH Width, UINT8 BarIndex, UINT64 Offset, UINTN Count, VOID *Buffer)
 {
   MOCK_PCI_DEV *D = PciDevFromProto (This);
   assert (D != NULL);
-  assert (Width == EfiPciIoWidthUint32 && Count == 1 && BarIndex == APPLE_T2_SEPM_BAR_INDEX);
+  assert (Width == EfiPciIoWidthUint32 && Count == 1);
+  if (D->MemReadForceStatus != EFI_SUCCESS) {
+    return D->MemReadForceStatus;
+  }
+  if (BarIndex != D->ActiveBarIndex) {
+    return EFI_UNSUPPORTED;
+  }
   D->Bar4ReadCalls++;
 
   UINT32 *Out = (UINT32 *)Buffer;
@@ -298,7 +349,7 @@ MockPciMemWrite (EFI_PCI_IO_PROTOCOL *This, EFI_PCI_IO_PROTOCOL_WIDTH Width, UIN
 {
   MOCK_PCI_DEV *D = PciDevFromProto (This);
   assert (D != NULL);
-  assert (Width == EfiPciIoWidthUint32 && Count == 1 && BarIndex == APPLE_T2_SEPM_BAR_INDEX);
+  assert (Width == EfiPciIoWidthUint32 && Count == 1 && BarIndex == D->ActiveBarIndex);
   D->Bar4WriteCalls++;
 
   UINT32 Val = *(UINT32 *)Buffer;
@@ -400,6 +451,9 @@ static EFI_FILE_PROTOCOL  gMockRootDir;
 static EFI_FILE_PROTOCOL  gMockEfiDir;
 static EFI_FILE_PROTOCOL  gMockExistingFile;
 static EFI_FILE_PROTOCOL  gMockReportFile;
+static EFI_FILE_PROTOCOL  gMockProbeFile;
+static EFI_HANDLE         gActiveFsHandle = NULL;
+static int                gActiveExtraIdx = -1;
 
 static UINTN
 Str16Len (const CHAR16 *S)
@@ -462,9 +516,31 @@ static EFI_STATUS EFIAPI
 MockRootOpen (EFI_FILE_PROTOCOL *This, EFI_FILE_PROTOCOL **NewHandle, CHAR16 *FileName, UINT64 OpenMode, UINT64 Attrs)
 {
   (VOID)This;
-  (VOID)OpenMode;
   (VOID)Attrs;
   gEnv.FsOpenCalls++;
+
+  if (gActiveExtraIdx >= 0) {
+    UINTN Prio = gEnv.ExtraEspPrio[gActiveExtraIdx];
+    if ((OpenMode & EFI_FILE_MODE_WRITE) == 0) {
+      if (Str16Eq (FileName, L"EFI\\OC\\Tools\\T2SepDiag.efi") && Prio >= 3U) {
+        *NewHandle = &gMockProbeFile;
+        return EFI_SUCCESS;
+      }
+      if (Str16Eq (FileName, L"EFI\\OC\\OpenCore.efi") && Prio >= 2U) {
+        *NewHandle = &gMockProbeFile;
+        return EFI_SUCCESS;
+      }
+      if (Str16Eq (FileName, L"EFI") && Prio >= 1U) {
+        *NewHandle = &gMockProbeFile;
+        return EFI_SUCCESS;
+      }
+      return EFI_NOT_FOUND;
+    }
+    if (gEnv.ExtraEspReadOnly[gActiveExtraIdx]) {
+      return EFI_UNSUPPORTED;
+    }
+  }
+
   if (Str16Eq (FileName, L"EFI")) {
     *NewHandle = &gMockEfiDir;
     return EFI_SUCCESS;
@@ -489,16 +565,27 @@ MockEfiDirOpen (EFI_FILE_PROTOCOL *This, EFI_FILE_PROTOCOL **NewHandle, CHAR16 *
   UINTN Len = Str16Len (FileName);
   assert (Len < sizeof (gEnv.SavedFileName) / sizeof (gEnv.SavedFileName[0]));
   memcpy (gEnv.SavedFileName, FileName, (Len + 1U) * sizeof (CHAR16));
-  gEnv.SavedReportSize = 0;
-  gEnv.SavedReport[0]  = '\0';
-  *NewHandle           = &gMockReportFile;
+  gEnv.SavedReportSize      = 0;
+  gEnv.SavedReport[0]       = '\0';
+  gEnv.LastWrittenEspHandle = gActiveFsHandle;
+  *NewHandle                = &gMockReportFile;
   return EFI_SUCCESS;
 }
+
+static EFI_SIMPLE_FILE_SYSTEM_PROTOCOL gMockExtraFs[4];
 
 static EFI_STATUS EFIAPI
 MockOpenVolume (EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *This, EFI_FILE_PROTOCOL **Root)
 {
-  (VOID)This;
+  gActiveExtraIdx = -1;
+  gActiveFsHandle = (EFI_HANDLE)0xE500;
+  for (int i = 0; i < 4; ++i) {
+    if (This == &gMockExtraFs[i]) {
+      gActiveExtraIdx = i;
+      gActiveFsHandle = (EFI_HANDLE)(uintptr_t)(0xE510U + (uintptr_t)i);
+      break;
+    }
+  }
   *Root = &gMockRootDir;
   return EFI_SUCCESS;
 }
@@ -611,6 +698,20 @@ MockLocateHandleBuffer (EFI_LOCATE_SEARCH_TYPE SearchType, EFI_GUID *Protocol, V
     *Buffer    = Arr;
     return EFI_SUCCESS;
   }
+  if (CompareGuid (Protocol, &gEfiSimpleFileSystemProtocolGuid)) {
+    if (gEnv.ExtraEspCount == 0) {
+      return EFI_NOT_FOUND;
+    }
+    EFI_HANDLE *Arr = NULL;
+    EFI_STATUS St = MockAllocatePool (EfiBootServicesData, (UINTN)gEnv.ExtraEspCount * sizeof (EFI_HANDLE), (VOID **)&Arr);
+    if (EFI_ERROR (St)) return St;
+    for (int i = 0; i < gEnv.ExtraEspCount; ++i) {
+      Arr[i] = (EFI_HANDLE)(uintptr_t)(0xE510 + i);
+    }
+    *NoHandles = (UINTN)gEnv.ExtraEspCount;
+    *Buffer    = Arr;
+    return EFI_SUCCESS;
+  }
   return EFI_NOT_FOUND;
 }
 
@@ -622,11 +723,16 @@ MockHandleProtocol (EFI_HANDLE Handle, EFI_GUID *Protocol, VOID **Interface)
     return EFI_SUCCESS;
   }
   if (CompareGuid (Protocol, &gEfiSimpleFileSystemProtocolGuid)) {
-    if (!gEnv.HasEsp || Handle != (EFI_HANDLE)0xE500) {
-      return EFI_UNSUPPORTED;
+    if (gEnv.HasEsp && Handle == (EFI_HANDLE)0xE500) {
+      *Interface = &gMockFs;
+      return EFI_SUCCESS;
     }
-    *Interface = &gMockFs;
-    return EFI_SUCCESS;
+    uintptr_t ExtraIdx = (uintptr_t)Handle - 0xE510U;
+    if (ExtraIdx < (uintptr_t)gEnv.ExtraEspCount) {
+      *Interface = &gMockExtraFs[ExtraIdx];
+      return EFI_SUCCESS;
+    }
+    return EFI_UNSUPPORTED;
   }
   if (CompareGuid (Protocol, &gEfiPciIoProtocolGuid)) {
     uintptr_t Idx = (uintptr_t)Handle - 0x2000U;
@@ -772,17 +878,21 @@ AddMockPciDev (UINTN Bus, UINTN Dev, UINTN Func, UINT16 Vid, UINT16 Did)
   SetCfg32 (D, 0x20, 0x00000004U);
   SetCfg32 (D, 0x24, 0x00000040U);
 
-  D->InboxCtrl  = APPLE_T2_SEPM_INBOX_EMPTY_BIT;
-  D->OutboxCtrl = 0x00000000U;
-  D->StatusReg  = 0x00000001U;
-  D->AkfCtrl0   = 0x00000000U;
-  D->AkfCtrl1   = 0x00000001U;
+  D->ActiveBarIndex      = APPLE_T2_SEPM_BAR_INDEX;
+  D->MemReadForceStatus  = EFI_SUCCESS;
+  D->ExposeBarAttributes = FALSE;
+  D->InboxCtrl           = APPLE_T2_SEPM_INBOX_EMPTY_BIT;
+  D->OutboxCtrl          = 0x00000000U;
+  D->StatusReg           = 0x00000001U;
+  D->AkfCtrl0            = 0x00000000U;
+  D->AkfCtrl1            = 0x00000001U;
 
-  D->Proto.Mem.Read    = MockPciMemRead;
-  D->Proto.Mem.Write   = MockPciMemWrite;
-  D->Proto.Pci.Read    = MockPciCfgRead;
-  D->Proto.Pci.Write   = MockPciCfgWrite;
-  D->Proto.GetLocation = MockPciGetLocation;
+  D->Proto.Mem.Read         = MockPciMemRead;
+  D->Proto.Mem.Write        = MockPciMemWrite;
+  D->Proto.Pci.Read         = MockPciCfgRead;
+  D->Proto.Pci.Write        = MockPciCfgWrite;
+  D->Proto.GetLocation      = MockPciGetLocation;
+  D->Proto.GetBarAttributes = MockPciGetBarAttributes;
   return D;
 }
 
@@ -842,6 +952,11 @@ ResetEnv (const CHAR16 *LoadOptions)
   memset (&gMockEfiDir, 0, sizeof (gMockEfiDir));
   memset (&gMockExistingFile, 0, sizeof (gMockExistingFile));
   memset (&gMockReportFile, 0, sizeof (gMockReportFile));
+  memset (&gMockProbeFile, 0, sizeof (gMockProbeFile));
+  for (int i = 0; i < 4; ++i) {
+    gMockExtraFs[i].Revision   = 0x10000;
+    gMockExtraFs[i].OpenVolume = MockOpenVolume;
+  }
 
   gMockRootDir.Open        = MockRootOpen;
   gMockRootDir.Close       = MockFileClose;
@@ -852,6 +967,7 @@ ResetEnv (const CHAR16 *LoadOptions)
   gMockReportFile.Write    = MockFileWrite;
   gMockReportFile.Flush    = MockFileFlush;
   gMockReportFile.Close    = MockFileClose;
+  gMockProbeFile.Close     = MockFileClose;
 
   memset (&gMockBS, 0, sizeof (gMockBS));
   memset (&gMockRT, 0, sizeof (gMockRT));
@@ -1199,6 +1315,77 @@ test_fallback_filename_verbose_and_pause (void)
   printf ("PASS: test_fallback_filename_verbose_and_pause\n");
 }
 
+static void
+test_esp_fallback_when_device_handle_unsupported (void)
+{
+  // Case A: RealPath=false -> DeviceHandle lacks SimpleFileSystem; picks priority-3 ESP with T2SepDiag.efi
+  ResetEnv (L"--no-pause");
+  gEnv.HasEsp                   = FALSE;
+  gEnv.LoadedImage.DeviceHandle = (EFI_HANDLE)0xDEAD;
+  gEnv.ExtraEspCount            = 3;
+  gEnv.ExtraEspPrio[0]          = 1U; // Generic \EFI
+  gEnv.ExtraEspPrio[1]          = 2U; // OpenCore \EFI\OC\OpenCore.efi
+  gEnv.ExtraEspPrio[2]          = 3U; // USB ESP with \EFI\OC\Tools\T2SepDiag.efi
+  AddMockPciDev (0x02, 0x00, 0x02, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_SEPM);
+
+  EFI_STATUS St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_SUCCESS);
+  assert (gEnv.LastWrittenEspHandle == (EFI_HANDLE)0xE512);
+  assert (strstr (gEnv.ConsoleBuf, "Saved: \\EFI\\T2SepDiag-20261217-053045.txt") != NULL);
+  assert (gEnv.PoolAllocCount == gEnv.PoolFreeCount);
+
+  // Case B: Priority-3 ESP is read-only -> falls back cleanly to writable priority-2 OpenCore ESP
+  ResetEnv (L"--no-pause");
+  gEnv.HasEsp                   = FALSE;
+  gEnv.LoadedImage.DeviceHandle = NULL;
+  gEnv.ExtraEspCount            = 3;
+  gEnv.ExtraEspPrio[0]          = 1U;
+  gEnv.ExtraEspPrio[1]          = 2U;
+  gEnv.ExtraEspPrio[2]          = 3U;
+  gEnv.ExtraEspReadOnly[2]      = TRUE;
+  AddMockPciDev (0x02, 0x00, 0x02, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_SEPM);
+
+  St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_SUCCESS);
+  assert (gEnv.LastWrittenEspHandle == (EFI_HANDLE)0xE511);
+  assert (gEnv.PoolAllocCount == gEnv.PoolFreeCount);
+
+  printf ("PASS: test_esp_fallback_when_device_handle_unsupported\n");
+}
+
+static void
+test_sepm_bar4_packed_index_and_mem_read_error (void)
+{
+  // Case A: UEFI packs 64-bit BAR4 at PciIo BarIndex=2 (BAR4 index 4 returns EFI_UNSUPPORTED)
+  ResetEnv (L"--drain-sep --no-file --no-pause");
+  MOCK_PCI_DEV *Sepm = AddMockPciDev (0x02, 0x00, 0x02, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_SEPM);
+  Sepm->ActiveBarIndex      = 2U;
+  Sepm->ExposeBarAttributes = TRUE;
+  Sepm->FifoCount           = 1;
+  Sepm->Fifo[0][0]          = 0xAABB1122U;
+
+  EFI_STATUS St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_SUCCESS);
+  assert (Sepm->FifoHead == 1);
+  assert (strstr (gEnv.ConsoleBuf, "SEPM BARs:") != NULL);
+  assert (strstr (gEnv.ConsoleBuf, "SEPM BAR4 (BEFORE): INBOX_CTRL=") != NULL);
+  assert (strstr (gEnv.ConsoleBuf, "SEPM BAR4 (AFTER): INBOX_CTRL=0x00020000(empty)") != NULL);
+  assert (gEnv.PoolAllocCount == gEnv.PoolFreeCount);
+
+  // Case B: BAR4 assigned in config space, MSE=1, but PciIo->Mem.Read returns EFI_UNSUPPORTED
+  ResetEnv (L"--no-file --no-pause");
+  Sepm = AddMockPciDev (0x02, 0x00, 0x02, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_SEPM);
+  Sepm->MemReadForceStatus = EFI_UNSUPPORTED;
+
+  St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_SUCCESS);
+  assert (strstr (gEnv.ConsoleBuf, "SEPM BARs:") != NULL);
+  assert (strstr (gEnv.ConsoleBuf, "BAR4=0x0000004000000000 idx=4 Mem.Read=0x8000000000000003") != NULL);
+  assert (gEnv.PoolAllocCount == gEnv.PoolFreeCount);
+
+  printf ("PASS: test_sepm_bar4_packed_index_and_mem_read_error\n");
+}
+
 int
 main (void)
 {
@@ -1212,6 +1399,8 @@ main (void)
   test_experimental_rearm_sep ();
   test_experimental_flr_sep ();
   test_fallback_filename_verbose_and_pause ();
+  test_esp_fallback_when_device_handle_unsupported ();
+  test_sepm_bar4_packed_index_and_mem_read_error ();
   printf ("All T2SepDiag host unit tests passed.\n");
   return 0;
 }

@@ -9,7 +9,7 @@
   BASE_NAME                      = T2SepDiag
   FILE_GUID                      = 8A3E5C21-6F4B-4D92-B718-3C9E2A14F06D
   MODULE_TYPE                    = UEFI_APPLICATION
-  VERSION_STRING                 = 0.1.0
+  VERSION_STRING                 = 0.1.1
   ENTRY_POINT                    = T2SepDiagEntryPoint
 
 [Sources]
