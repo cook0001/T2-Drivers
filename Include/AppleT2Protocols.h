@@ -220,7 +220,7 @@ typedef struct {
   VOID                                *SetupFiles;    // offset 0x20
 } APPLE_T2_DEBUG_LOG_PROTOCOL;
 
-// Apple T2 EFI SEP protocol (verified in apfs.efi 0x78923, 0x78c8f, 0x81226..0x812ec).
+// Apple T2 EFI SEP protocol (verified in macOS 26.7.3 apfs.efi 0x7cea2, 0x7d21c, 0x8646e..0x86534).
 // 307F4965-33E3-4ABA-9A1A-0010D0ABA328
 #define APPLE_T2_SEP_PROTOCOL_GUID \
   { 0x307F4965, 0x33E3, 0x4ABA, { 0x9A, 0x1A, 0x00, 0x10, 0xD0, 0xAB, 0xA3, 0x28 } }
@@ -268,6 +268,9 @@ struct APPLE_T2_SEP_PROTOCOL_ {
 #define APPLE_T2_SECURE_BOOT_PROTOCOL_GUID \
   { 0x24B73556, 0x2197, 0x4702, { 0x82, 0xA8, 0x3E, 0x13, 0x37, 0xDA, 0xFB, 0xF2 } }
 
+#define APPLE_SECURE_BOOT_MIN_BASE_REVISION     1U
+#define APPLE_SECURE_BOOT_MIN_WINDOWS_REVISION  4U
+
 typedef struct APPLE_T2_SECURE_BOOT_PROTOCOL_ APPLE_T2_SECURE_BOOT_PROTOCOL;
 
 typedef
@@ -294,8 +297,13 @@ struct APPLE_T2_SECURE_BOOT_PROTOCOL_ {
   VOID                   *SetWindowsFailureReason; // offset 0x68
 };
 
-// Additional Apple / UEFI pre-boot protocol GUIDs (verified in boot.efi, apfs.efi, and EDK2).
+// Additional Apple / UEFI pre-boot protocol GUIDs (verified in boot.efi, apfs.efi, OpenCorePkg, and EDK2).
+// 314735F0-26FE-11E8-A470-B8E8562CBAFA (OpenCorePkg AppleImg4Verification.h)
 #define APPLE_T2_IMG4_VERIFICATION_PROTOCOL_GUID \
+  { 0x314735F0, 0x26FE, 0x11E8, { 0xA4, 0x70, 0xB8, 0xE8, 0x56, 0x2C, 0xBA, 0xFA } }
+
+// 8ECE08D8-A6D4-430B-A7B0-2DF318E7884A (OpenCorePkg AppleDeviceControl.h, boot.efi 0xaa6c0)
+#define APPLE_T2_DEVICE_CONTROL_PROTOCOL_GUID \
   { 0x8ECE08D8, 0xA6D4, 0x430B, { 0xA7, 0xB0, 0x2D, 0xF3, 0x18, 0xE7, 0x88, 0x4A } }
 
 #define APPLE_T2_RESTART_DATA_PROTOCOL_GUID \

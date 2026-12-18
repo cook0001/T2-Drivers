@@ -43,6 +43,7 @@ typedef UINTN  EFI_TPL;
 #define EFI_DEVICE_ERROR       (EFI_ERROR_BIT | 7U)
 #define EFI_OUT_OF_RESOURCES   (EFI_ERROR_BIT | 9U)
 #define EFI_NOT_FOUND          (EFI_ERROR_BIT | 14U)
+#define EFI_TIMEOUT            (EFI_ERROR_BIT | 18U)
 #define EFI_ALREADY_STARTED    (EFI_ERROR_BIT | 20U)
 #define EFI_ERROR(Status)      (((Status) & EFI_ERROR_BIT) != 0)
 
