@@ -15,12 +15,15 @@
 #include <Protocol/SimpleFileSystem.h>
 #endif
 
-// Opt-in experimental SEP recovery actions (all OFF by default; default mode is read-only).
+// Opt-in experimental SEP probe/recovery actions (all OFF by default; default mode is read-only).
 #define T2_SEP_ACTION_DRAIN  (1U << 0)
 #define T2_SEP_ACTION_REARM  (1U << 1)
 #define T2_SEP_ACTION_FLR    (1U << 2)
+#define T2_SEP_ACTION_PING   (1U << 3)
 
-#define T2_SEP_DIAG_REPORT_CAPACITY  (128U * 1024U)
+#define T2_SEP_DIAG_REPORT_CAPACITY  (512U * 1024U)
+#define T2_SEP_DIAG_DEBUG_LOG_CAP    (128U * 1024U)
+#define T2_SEP_DIAG_PING_TIMEOUT_MS  2000U
 #define T2_SEP_DIAG_MAX_DRAIN_MSGS   64U
 #define T2_SEP_DIAG_MAX_NVRAM_VARS   1024U
 #define T2_SEP_DIAG_MAX_CAP_HOPS     48U

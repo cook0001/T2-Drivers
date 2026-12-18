@@ -192,6 +192,11 @@ typedef EFI_STATUS (EFIAPI *EFI_HANDLE_PROTOCOL)(
   IN  EFI_GUID    *Protocol,
   OUT VOID        **Interface
   );
+typedef EFI_STATUS (EFIAPI *EFI_PROTOCOLS_PER_HANDLE)(
+  IN  EFI_HANDLE  Handle,
+  OUT EFI_GUID    ***ProtocolBuffer,
+  OUT UINTN       *ProtocolBufferCount
+  );
 typedef EFI_STATUS (EFIAPI *EFI_INSTALL_PROTOCOL_INTERFACE)(
   IN OUT EFI_HANDLE  *Handle,
   IN     EFI_GUID    *Protocol,
@@ -232,6 +237,7 @@ typedef struct {
   EFI_LOCATE_PROTOCOL               LocateProtocol;
   EFI_LOCATE_HANDLE_BUFFER          LocateHandleBuffer;
   EFI_HANDLE_PROTOCOL               HandleProtocol;
+  EFI_PROTOCOLS_PER_HANDLE          ProtocolsPerHandle;
   EFI_INSTALL_PROTOCOL_INTERFACE    InstallProtocolInterface;
   EFI_UNINSTALL_PROTOCOL_INTERFACE  UninstallProtocolInterface;
   EFI_CREATE_EVENT_EX               CreateEventEx;
@@ -272,9 +278,18 @@ struct _EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL {
 };
 
 typedef struct {
+  EFI_GUID  VendorGuid;
+  VOID      *VendorTable;
+} EFI_CONFIGURATION_TABLE;
+
+typedef struct {
   EFI_TABLE_HEADER                 Hdr;
+  CHAR16                           *FirmwareVendor;
+  UINT32                           FirmwareRevision;
   EFI_SIMPLE_TEXT_INPUT_PROTOCOL   *ConIn;
   EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *ConOut;
+  UINTN                            NumberOfTableEntries;
+  EFI_CONFIGURATION_TABLE          *ConfigurationTable;
 } EFI_SYSTEM_TABLE;
 
 typedef struct {

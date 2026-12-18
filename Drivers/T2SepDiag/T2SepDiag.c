@@ -1,10 +1,19 @@
 #include "T2SepDiag.h"
 
 STATIC EFI_GUID  mAppleSystemInfoProtocolGuid  = APPLE_T2_SYSTEM_INFO_PROTOCOL_GUID;
+STATIC EFI_GUID  mAppleOsInfoProtocolGuid      = APPLE_T2_OS_INFO_PROTOCOL_GUID;
 STATIC EFI_GUID  mAppleGebkProtocolGuid        = APPLE_T2_GEBK_PROTOCOL_GUID;
 STATIC EFI_GUID  mAppleSmcIoProtocolGuid       = APPLE_T2_SMC_IO_PROTOCOL_GUID;
 STATIC EFI_GUID  mAppleRtcRamProtocolGuid      = APPLE_T2_RTC_RAM_PROTOCOL_GUID;
 STATIC EFI_GUID  mAppleDebugLogProtocolGuid    = APPLE_T2_DEBUG_LOG_PROTOCOL_GUID;
+STATIC EFI_GUID  mAppleSepProtocolGuid         = APPLE_T2_SEP_PROTOCOL_GUID;
+STATIC EFI_GUID  mAppleSecureBootProtocolGuid  = APPLE_T2_SECURE_BOOT_PROTOCOL_GUID;
+STATIC EFI_GUID  mAppleImg4VerifyProtocolGuid  = APPLE_T2_IMG4_VERIFICATION_PROTOCOL_GUID;
+STATIC EFI_GUID  mAppleRestartDataProtocolGuid = APPLE_T2_RESTART_DATA_PROTOCOL_GUID;
+STATIC EFI_GUID  mAppleApfsUnlockProtocolGuid  = APPLE_T2_APFS_UNLOCK_PROTOCOL_GUID;
+STATIC EFI_GUID  mAppleBootPolicyProtocolGuid  = APPLE_T2_BOOT_POLICY_PROTOCOL_GUID;
+STATIC EFI_GUID  mEfiSecurityArchProtocolGuid  = T2_EFI_SECURITY_ARCH_PROTOCOL_GUID;
+STATIC EFI_GUID  mEfiSecurity2ArchProtocolGuid = T2_EFI_SECURITY2_ARCH_PROTOCOL_GUID;
 
 STATIC CONST EFI_GUID  mGuidAppleBoot        = APPLE_BOOT_VARIABLE_GUID;
 STATIC CONST EFI_GUID  mGuidAppleSecureBoot  = APPLE_SECURE_BOOT_VARIABLE_GUID;
@@ -194,6 +203,8 @@ T2SepDiagParseLoadOptions (
       Config->ActionMask |= T2_SEP_ACTION_REARM;
     } else if (T2TokenEqualsAscii (&Options[Start], Len, "--flr-sep")) {
       Config->ActionMask |= T2_SEP_ACTION_FLR;
+    } else if (T2TokenEqualsAscii (&Options[Start], Len, "--ping-sep")) {
+      Config->ActionMask |= T2_SEP_ACTION_PING;
     } else if (T2TokenEqualsAscii (&Options[Start], Len, "--dry-run")) {
       Config->DryRun = TRUE;
     } else if (T2TokenEqualsAscii (&Options[Start], Len, "--no-file")) {
@@ -558,6 +569,51 @@ T2GuidLabel (
   if (CompareGuid (Guid, &mGuidEfiGlobal)) {
     return "EfiGlobal";
   }
+  if (CompareGuid (Guid, &mAppleSepProtocolGuid)) {
+    return "AppleSepProtocol";
+  }
+  if (CompareGuid (Guid, &mAppleSecureBootProtocolGuid)) {
+    return "AppleSecureBootProtocol";
+  }
+  if (CompareGuid (Guid, &mAppleImg4VerifyProtocolGuid)) {
+    return "AppleImg4VerifyProtocol";
+  }
+  if (CompareGuid (Guid, &mAppleRestartDataProtocolGuid)) {
+    return "AppleRestartDataProtocol";
+  }
+  if (CompareGuid (Guid, &mAppleApfsUnlockProtocolGuid)) {
+    return "ApfsVolumeUnlockProtocol";
+  }
+  if (CompareGuid (Guid, &mAppleBootPolicyProtocolGuid)) {
+    return "AppleBootPolicyProtocol";
+  }
+  if (CompareGuid (Guid, &mAppleSystemInfoProtocolGuid)) {
+    return "AppleSystemInfoProtocol";
+  }
+  if (CompareGuid (Guid, &mAppleOsInfoProtocolGuid)) {
+    return "AppleOsInfoProtocol";
+  }
+  if (CompareGuid (Guid, &mAppleGebkProtocolGuid)) {
+    return "AppleGebkProtocol";
+  }
+  if (CompareGuid (Guid, &mAppleSmcIoProtocolGuid)) {
+    return "AppleSmcIoProtocol";
+  }
+  if (CompareGuid (Guid, &mAppleRtcRamProtocolGuid)) {
+    return "AppleRtcRamProtocol";
+  }
+  if (CompareGuid (Guid, &mAppleDebugLogProtocolGuid)) {
+    return "AppleDebugLogProtocol";
+  }
+  if (CompareGuid (Guid, &mEfiSecurityArchProtocolGuid)) {
+    return "EfiSecurityArchProtocol";
+  }
+  if (CompareGuid (Guid, &mEfiSecurity2ArchProtocolGuid)) {
+    return "EfiSecurity2ArchProtocol";
+  }
+  if (CompareGuid (Guid, &gEfiPciIoProtocolGuid)) {
+    return "EfiPciIoProtocol";
+  }
   return NULL;
 }
 
@@ -639,6 +695,9 @@ T2DumpRtcAndSmc (
   RtcRam = NULL;
   Status = gBS->LocateProtocol (&mAppleRtcRamProtocolGuid, NULL, (VOID **)&RtcRam);
   if (!EFI_ERROR (Status) && RtcRam != NULL && RtcRam->ReadMemory != NULL) {
+    UINT8    HibMagic[APPLE_RTC_HIBERNATE_MAGIC_SIZE];
+    BOOLEAN  HasAaplMagic;
+
     ZeroMem (WlfBuf, sizeof (WlfBuf));
     Status = RtcRam->ReadMemory (RtcRam, WlfBuf, sizeof (WlfBuf), APPLE_RTC_WLF_OFFSET);
     if (!EFI_ERROR (Status)) {
@@ -654,6 +713,24 @@ T2DumpRtcAndSmc (
       T2BufAppendHex (Report, (UINT64)Status, 16);
       T2BufAppendChar (Report, '\n');
     }
+
+    // Check only the 4-byte hibernate signature at 0x80..0x83; never read key bytes at 0x84..0xAF.
+    ZeroMem (HibMagic, sizeof (HibMagic));
+    Status       = RtcRam->ReadMemory (RtcRam, HibMagic, sizeof (HibMagic), APPLE_RTC_HIBERNATE_MAGIC_OFFSET);
+    HasAaplMagic = (!EFI_ERROR (Status)
+                    && HibMagic[0] == 'A'
+                    && HibMagic[1] == 'A'
+                    && HibMagic[2] == 'P'
+                    && HibMagic[3] == 'L');
+    T2SecureZeroMem (HibMagic, sizeof (HibMagic));
+    T2BufAppendAscii (Report, "Hibernate Magic (0x80..0x83): ");
+    if (EFI_ERROR (Status)) {
+      T2BufAppendAscii (Report, "status=0x");
+      T2BufAppendHex (Report, (UINT64)Status, 16);
+    } else {
+      T2BufAppendAscii (Report, HasAaplMagic ? "present ('AAPL')" : "absent");
+    }
+    T2BufAppendChar (Report, '\n');
   } else {
     T2BufAppendAscii (Report, "AppleRtcRam protocol unavailable\n");
   }
@@ -1203,6 +1280,68 @@ T2RunFlrOnSepm (
 
 STATIC
 VOID
+T2RunSepPingAction (
+  IN OUT T2_REPORT_BUF  *Report,
+  IN OUT T2_REPORT_BUF  *Summary
+  )
+{
+  EFI_STATUS             Status;
+  APPLE_T2_SEP_PROTOCOL  *Sep;
+  UINT64                 TxMsg;
+  UINT64                 RxMsg;
+
+  Sep    = NULL;
+  Status = gBS->LocateProtocol (&mAppleSepProtocolGuid, NULL, (VOID **)&Sep);
+  if (EFI_ERROR (Status) || Sep == NULL) {
+    T2BufAppendAscii (Report, "  [--ping-sep] Skipped: EFI_SEP_PROTOCOL unavailable (status=0x");
+    T2BufAppendHex (Report, (UINT64)Status, 16);
+    T2BufAppendAscii (Report, ")\n");
+    T2BufAppendAscii (Summary, "Action --ping-sep: EFI_SEP_PROTOCOL unavailable\n");
+    return;
+  }
+
+  if (Sep->SendMessage == NULL || Sep->ReceiveMessage == NULL) {
+    T2BufAppendAscii (Report, "  [--ping-sep] Skipped: SendMessage or ReceiveMessage is NULL\n");
+    T2BufAppendAscii (Summary, "Action --ping-sep: skipped (NULL fn)\n");
+    return;
+  }
+
+  TxMsg  = APPLE_T2_SEP_NOP_MSG;
+  Status = Sep->SendMessage (Sep, &TxMsg, T2_SEP_DIAG_PING_TIMEOUT_MS);
+  T2BufAppendAscii (Report, "  [--ping-sep] SendMessage(EP0 NOP=0x");
+  T2BufAppendHex (Report, TxMsg, 16);
+  T2BufAppendAscii (Report, ", ");
+  T2BufAppendDec (Report, T2_SEP_DIAG_PING_TIMEOUT_MS);
+  T2BufAppendAscii (Report, "ms): status=0x");
+  T2BufAppendHex (Report, (UINT64)Status, 16);
+  T2BufAppendChar (Report, '\n');
+
+  if (EFI_ERROR (Status)) {
+    T2BufAppendAscii (Summary, "Action --ping-sep: send err=0x");
+    T2BufAppendHex (Summary, (UINT64)Status, 16);
+    T2BufAppendChar (Summary, '\n');
+    return;
+  }
+
+  RxMsg  = 0;
+  Status = Sep->ReceiveMessage (Sep, &RxMsg, APPLE_T2_SEP_EP_CONTROL, T2_SEP_DIAG_PING_TIMEOUT_MS);
+  T2BufAppendAscii (Report, "  [--ping-sep] ReceiveMessage(EP0, ");
+  T2BufAppendDec (Report, T2_SEP_DIAG_PING_TIMEOUT_MS);
+  T2BufAppendAscii (Report, "ms): status=0x");
+  T2BufAppendHex (Report, (UINT64)Status, 16);
+  T2BufAppendAscii (Report, " reply=0x");
+  T2BufAppendHex (Report, RxMsg, 16);
+  T2BufAppendChar (Report, '\n');
+
+  T2BufAppendAscii (Summary, "Action --ping-sep: recv=0x");
+  T2BufAppendHex (Summary, (UINT64)Status, 16);
+  T2BufAppendAscii (Summary, " reply=0x");
+  T2BufAppendHex (Summary, RxMsg, 16);
+  T2BufAppendChar (Summary, '\n');
+}
+
+STATIC
+VOID
 T2RunExperimentalSepActions (
   IN     EFI_PCI_IO_PROTOCOL       *PciIo,
   IN     CONST T2_PCI_INFO         *InitialInfo,
@@ -1275,6 +1414,10 @@ T2RunExperimentalSepActions (
     }
   }
 
+  if ((ActionMask & T2_SEP_ACTION_PING) != 0) {
+    T2RunSepPingAction (Report, Summary);
+  }
+
   if (T2ReadPciInfo (PciIo, &CurInfo)) {
     T2ReadSepmBar4 (PciIo, &CurInfo, &CurBar4);
     T2LogSepmBar4 (Report, "AFTER", &CurBar4);
@@ -1284,10 +1427,92 @@ T2RunExperimentalSepActions (
 
 STATIC
 VOID
+T2DumpHandleProtocols (
+  IN     EFI_HANDLE     Handle,
+  IN OUT T2_REPORT_BUF  *Report
+  )
+{
+  EFI_STATUS  Status;
+  EFI_GUID    **ProtoGuids;
+  UINTN       ProtoCount;
+  UINTN       Idx;
+
+  if (gBS->ProtocolsPerHandle == NULL || gBS->FreePool == NULL) {
+    return;
+  }
+
+  ProtoGuids = NULL;
+  ProtoCount = 0;
+  Status     = gBS->ProtocolsPerHandle (Handle, &ProtoGuids, &ProtoCount);
+  if (EFI_ERROR (Status) || ProtoGuids == NULL) {
+    T2BufAppendAscii (Report, "  Protocols: unavailable (status=0x");
+    T2BufAppendHex (Report, (UINT64)Status, 16);
+    T2BufAppendAscii (Report, ")\n");
+    return;
+  }
+
+  T2BufAppendAscii (Report, "  Protocols (");
+  T2BufAppendDec (Report, ProtoCount);
+  T2BufAppendAscii (Report, "):\n");
+  for (Idx = 0; Idx < ProtoCount; ++Idx) {
+    CONST CHAR8  *Label;
+
+    if (ProtoGuids[Idx] == NULL) {
+      continue;
+    }
+    T2BufAppendAscii (Report, "    - ");
+    T2BufAppendGuid (Report, ProtoGuids[Idx]);
+    Label = T2GuidLabel (ProtoGuids[Idx]);
+    if (Label != NULL) {
+      T2BufAppendAscii (Report, " (");
+      T2BufAppendAscii (Report, Label);
+      T2BufAppendChar (Report, ')');
+    }
+    T2BufAppendChar (Report, '\n');
+  }
+
+  gBS->FreePool (ProtoGuids);
+}
+
+STATIC
+VOID
+T2DumpPciConfigSpace (
+  IN     EFI_PCI_IO_PROTOCOL  *PciIo,
+  IN OUT T2_REPORT_BUF        *Report
+  )
+{
+  UINT32       Cfg32[64];
+  CONST UINT8  *CfgBytes;
+  UINT32       Row;
+
+  if (PciIo == NULL || PciIo->Pci.Read == NULL) {
+    return;
+  }
+
+  ZeroMem (Cfg32, sizeof (Cfg32));
+  if (EFI_ERROR (PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, 0x00, 64U, Cfg32))) {
+    T2BufAppendAscii (Report, "  PCI Config (0x00..0xFF): read failed\n");
+    return;
+  }
+
+  CfgBytes = (CONST UINT8 *)Cfg32;
+  T2BufAppendAscii (Report, "  PCI Config (0x00..0xFF):\n");
+  for (Row = 0; Row < 256U; Row += 16U) {
+    T2BufAppendAscii (Report, "    0x");
+    T2BufAppendHex (Report, Row, 2);
+    T2BufAppendAscii (Report, ": ");
+    T2BufAppendHexBytes (Report, &CfgBytes[Row], 16U);
+    T2BufAppendChar (Report, '\n');
+  }
+}
+
+STATIC
+VOID
 T2DumpApplePciAndSepm (
-  IN     UINT32         ActionMask,
-  IN OUT T2_REPORT_BUF  *Report,
-  IN OUT T2_REPORT_BUF  *Summary
+  IN     UINT32                ActionMask,
+  OUT    EFI_PCI_IO_PROTOCOL   **OutSepmPciIo,
+  IN OUT T2_REPORT_BUF         *Report,
+  IN OUT T2_REPORT_BUF         *Summary
   )
 {
   EFI_STATUS  Status;
@@ -1297,6 +1522,9 @@ T2DumpApplePciAndSepm (
   UINTN       AppleCount;
   BOOLEAN     FoundSepm;
 
+  if (OutSepmPciIo != NULL) {
+    *OutSepmPciIo = NULL;
+  }
   T2BufAppendAscii (Report, "\n[APPLE PCIe DEVICES (Vendor 0x106B)]\n");
 
   if (gBS->LocateHandleBuffer == NULL || gBS->FreePool == NULL) {
@@ -1417,10 +1645,19 @@ T2DumpApplePciAndSepm (
       T2BufAppendChar (Report, '\n');
     }
 
+    T2DumpHandleProtocols (Handles[Idx], Report);
+
+    if (Info.DeviceId == APPLE_T2_PCI_DEVICE_BCE || Info.DeviceId == APPLE_T2_PCI_DEVICE_SEPM) {
+      T2DumpPciConfigSpace (PciIo, Report);
+    }
+
     if (Info.DeviceId == APPLE_T2_PCI_DEVICE_SEPM) {
       T2_SEPM_BAR4_STATE  Bar4State;
 
       FoundSepm = TRUE;
+      if (OutSepmPciIo != NULL) {
+        *OutSepmPciIo = PciIo;
+      }
       T2ReadSepmBar4 (PciIo, &Info, &Bar4State);
       T2LogSepmBar4 (Report, "BEFORE", &Bar4State);
 
@@ -1465,6 +1702,400 @@ T2DumpApplePciAndSepm (
 }
 
 STATIC
+VOID
+T2DumpSystemAndConfigTables (
+  IN OUT T2_REPORT_BUF  *Report
+  )
+{
+  UINTN  Idx;
+  UINTN  Count;
+
+  T2BufAppendAscii (Report, "\n[UEFI SYSTEM & CONFIGURATION TABLES]\n");
+  if (gST == NULL) {
+    T2BufAppendAscii (Report, "gST unavailable\n");
+    return;
+  }
+
+  T2BufAppendAscii (Report, "UEFI Hdr.Revision: 0x");
+  T2BufAppendHex (Report, gST->Hdr.Revision, 8);
+  T2BufAppendAscii (Report, " FirmwareRevision: 0x");
+  T2BufAppendHex (Report, gST->FirmwareRevision, 8);
+  T2BufAppendAscii (Report, " FirmwareVendor: ");
+  if (gST->FirmwareVendor != NULL) {
+    T2BufAppendChar16AsAscii (Report, gST->FirmwareVendor);
+  } else {
+    T2BufAppendAscii (Report, "(null)");
+  }
+  T2BufAppendChar (Report, '\n');
+
+  Count = gST->NumberOfTableEntries;
+  T2BufAppendAscii (Report, "ConfigurationTables (");
+  T2BufAppendDec (Report, Count);
+  T2BufAppendAscii (Report, "):\n");
+
+  if (gST->ConfigurationTable == NULL || Count == 0) {
+    return;
+  }
+
+  if (Count > 256U) {
+    Count = 256U;
+  }
+  for (Idx = 0; Idx < Count; ++Idx) {
+    CONST CHAR8  *Label;
+
+    T2BufAppendAscii (Report, "  [");
+    T2BufAppendDec (Report, Idx);
+    T2BufAppendAscii (Report, "] ");
+    T2BufAppendGuid (Report, &gST->ConfigurationTable[Idx].VendorGuid);
+    Label = T2GuidLabel (&gST->ConfigurationTable[Idx].VendorGuid);
+    if (Label != NULL) {
+      T2BufAppendAscii (Report, " (");
+      T2BufAppendAscii (Report, Label);
+      T2BufAppendChar (Report, ')');
+    }
+    T2BufAppendAscii (Report, " ptr=0x");
+    T2BufAppendHex (Report, (UINT64)(UINTN)gST->ConfigurationTable[Idx].VendorTable, 16);
+    T2BufAppendChar (Report, '\n');
+  }
+}
+
+STATIC
+UINTN
+T2CountProtocolHandles (
+  IN EFI_GUID  *Guid
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       HandleCount;
+  EFI_HANDLE  *Handles;
+
+  if (gBS->LocateHandleBuffer == NULL || gBS->FreePool == NULL) {
+    return 0;
+  }
+
+  HandleCount = 0;
+  Handles     = NULL;
+  Status      = gBS->LocateHandleBuffer (ByProtocol, Guid, NULL, &HandleCount, &Handles);
+  if (Handles != NULL) {
+    gBS->FreePool (Handles);
+  }
+  return EFI_ERROR (Status) ? 0 : HandleCount;
+}
+
+STATIC
+VOID
+T2LogSbUint8Query (
+  IN OUT T2_REPORT_BUF                  *Report,
+  IN     CONST CHAR8                    *Name,
+  IN     APPLE_T2_SECURE_BOOT_PROTOCOL  *Sb,
+  IN     APPLE_T2_SB_GET_UINT8          Fn,
+  OUT    EFI_STATUS                     *OutStatus,
+  OUT    UINT8                          *OutVal
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       Val;
+
+  Val = 0;
+  if (Fn == NULL) {
+    Status = EFI_UNSUPPORTED;
+  } else {
+    Status = Fn (Sb, &Val);
+  }
+
+  T2BufAppendAscii (Report, "  ");
+  T2BufAppendAscii (Report, Name);
+  T2BufAppendAscii (Report, ": status=0x");
+  T2BufAppendHex (Report, (UINT64)Status, 16);
+  if (!EFI_ERROR (Status)) {
+    T2BufAppendAscii (Report, " val=0x");
+    T2BufAppendHex (Report, Val, 2);
+  }
+  T2BufAppendChar (Report, '\n');
+
+  if (OutStatus != NULL) {
+    *OutStatus = Status;
+  }
+  if (OutVal != NULL) {
+    *OutVal = Val;
+  }
+}
+
+STATIC
+VOID
+T2LogSimpleProtocolProbe (
+  IN OUT T2_REPORT_BUF  *Report,
+  IN     CONST CHAR8    *Name,
+  IN     EFI_GUID       *Guid,
+  IN     BOOLEAN        ReadFirstQwordAsRev
+  )
+{
+  EFI_STATUS  Status;
+  VOID        *Proto;
+  UINTN       Handles;
+
+  Proto   = NULL;
+  Status  = gBS->LocateProtocol (Guid, NULL, &Proto);
+  Handles = T2CountProtocolHandles (Guid);
+
+  T2BufAppendAscii (Report, Name);
+  T2BufAppendAscii (Report, " (");
+  T2BufAppendGuid (Report, Guid);
+  T2BufAppendAscii (Report, "): ");
+  if (EFI_ERROR (Status) || Proto == NULL) {
+    T2BufAppendAscii (Report, "absent (status=0x");
+    T2BufAppendHex (Report, (UINT64)Status, 16);
+    T2BufAppendAscii (Report, " handles=");
+    T2BufAppendDec (Report, Handles);
+    T2BufAppendAscii (Report, ")\n");
+    return;
+  }
+
+  T2BufAppendAscii (Report, "present ptr=0x");
+  T2BufAppendHex (Report, (UINT64)(UINTN)Proto, 16);
+  T2BufAppendAscii (Report, " handles=");
+  T2BufAppendDec (Report, Handles);
+  if (ReadFirstQwordAsRev) {
+    UINTN  Rev = 0;
+    CopyMem (&Rev, Proto, sizeof (Rev));
+    T2BufAppendAscii (Report, " rev=0x");
+    T2BufAppendHex (Report, (UINT64)Rev, 16);
+  }
+  T2BufAppendChar (Report, '\n');
+}
+
+STATIC
+VOID
+T2DumpAppleProtocols (
+  IN     EFI_PCI_IO_PROTOCOL  *SepmPciIo,
+  IN OUT T2_REPORT_BUF        *Report,
+  IN OUT T2_REPORT_BUF        *Summary
+  )
+{
+  EFI_STATUS                     Status;
+  APPLE_T2_SEP_PROTOCOL          *Sep;
+  APPLE_T2_SECURE_BOOT_PROTOCOL  *Sb;
+  UINTN                          SepHandles;
+
+  T2BufAppendAscii (Report, "\n[APPLE PRE-BOOT PROTOCOLS]\n");
+
+  // 1. EFI_SEP_PROTOCOL (307F4965-33E3-4ABA-9A1A-0010D0ABA328)
+  Sep        = NULL;
+  Status     = gBS->LocateProtocol (&mAppleSepProtocolGuid, NULL, (VOID **)&Sep);
+  SepHandles = T2CountProtocolHandles (&mAppleSepProtocolGuid);
+  if (EFI_ERROR (Status) || Sep == NULL) {
+    T2BufAppendAscii (Report, "EFI_SEP_PROTOCOL (307F4965-...): absent (status=0x");
+    T2BufAppendHex (Report, (UINT64)Status, 16);
+    T2BufAppendAscii (Report, " handles=");
+    T2BufAppendDec (Report, SepHandles);
+    T2BufAppendAscii (Report, ")\n");
+    T2BufAppendAscii (Summary, "EFI_SEP_PROTOCOL: absent\n");
+  } else {
+    CONST CHAR8  *PciMatch;
+
+    if (SepmPciIo == NULL) {
+      PciMatch = "SEPM-N/A";
+    } else if (Sep->PciIo == (VOID *)SepmPciIo) {
+      PciMatch = "matches-SEPM";
+    } else {
+      PciMatch = "DIFFERS-from-SEPM";
+    }
+
+    T2BufAppendAscii (Report, "EFI_SEP_PROTOCOL (307F4965-...): present ptr=0x");
+    T2BufAppendHex (Report, (UINT64)(UINTN)Sep, 16);
+    T2BufAppendAscii (Report, " handles=");
+    T2BufAppendDec (Report, SepHandles);
+    T2BufAppendChar (Report, '\n');
+    T2BufAppendAscii (Report, "  +0x00 Revision:    0x");
+    T2BufAppendHex (Report, Sep->Revision, 16);
+    T2BufAppendAscii (Report, "\n  +0x08 PciIo:       0x");
+    T2BufAppendHex (Report, (UINT64)(UINTN)Sep->PciIo, 16);
+    T2BufAppendAscii (Report, " (");
+    T2BufAppendAscii (Report, PciMatch);
+    T2BufAppendAscii (Report, ")\n  +0x10 Reserved10:  0x");
+    T2BufAppendHex (Report, (UINT64)(UINTN)Sep->Reserved10, 16);
+    T2BufAppendAscii (Report, "\n  +0x18 SetOolRecv:  0x");
+    T2BufAppendHex (Report, (UINT64)(UINTN)Sep->SetOolReceiveBuffer, 16);
+    T2BufAppendAscii (Report, "\n  +0x20 SetOolSend:  0x");
+    T2BufAppendHex (Report, (UINT64)(UINTN)Sep->SetOolSendBuffer, 16);
+    T2BufAppendAscii (Report, "\n  +0x28 SendMsg:     0x");
+    T2BufAppendHex (Report, (UINT64)(UINTN)Sep->SendMessage, 16);
+    T2BufAppendAscii (Report, "\n  +0x30 RecvMsg:     0x");
+    T2BufAppendHex (Report, (UINT64)(UINTN)Sep->ReceiveMessage, 16);
+    T2BufAppendChar (Report, '\n');
+
+    T2BufAppendAscii (Summary, "EFI_SEP_PROTOCOL: present rev=0x");
+    T2BufAppendHex (Summary, Sep->Revision, 8);
+    T2BufAppendAscii (Summary, " pciIo=");
+    T2BufAppendAscii (Summary, PciMatch);
+    T2BufAppendChar (Summary, '\n');
+  }
+
+  // 2. APPLE_SECURE_BOOT_PROTOCOL (24B73556-2197-4702-82A8-3E1337DAFBF2)
+  Sb     = NULL;
+  Status = gBS->LocateProtocol (&mAppleSecureBootProtocolGuid, NULL, (VOID **)&Sb);
+  if (EFI_ERROR (Status) || Sb == NULL) {
+    T2BufAppendAscii (Report, "APPLE_SECURE_BOOT_PROTOCOL: absent (status=0x");
+    T2BufAppendHex (Report, (UINT64)Status, 16);
+    T2BufAppendAscii (Report, ")\n");
+    T2BufAppendAscii (Summary, "AppleSecureBoot: absent\n");
+  } else {
+    EFI_STATUS  PolSt;
+    EFI_STATUS  FailSt;
+    EFI_STATUS  KFailSt;
+    UINT8       Pol;
+    UINT8       Fail;
+    UINT8       KFail;
+
+    T2BufAppendAscii (Report, "APPLE_SECURE_BOOT_PROTOCOL: present ptr=0x");
+    T2BufAppendHex (Report, (UINT64)(UINTN)Sb, 16);
+    T2BufAppendAscii (Report, " rev=0x");
+    T2BufAppendHex (Report, (UINT64)Sb->Revision, 16);
+    T2BufAppendChar (Report, '\n');
+
+    T2LogSbUint8Query (Report, "GetPolicy", Sb, Sb->GetPolicy, &PolSt, &Pol);
+    T2LogSbUint8Query (Report, "GetFailureReason", Sb, Sb->GetFailureReason, &FailSt, &Fail);
+    T2LogSbUint8Query (Report, "GetKernelFailureReason", Sb, Sb->GetKernelFailureReason, &KFailSt, &KFail);
+    T2LogSbUint8Query (Report, "GetWindowsPolicy", Sb, Sb->GetWindowsPolicy, NULL, NULL);
+    T2LogSbUint8Query (Report, "GetWindowsFailureReason", Sb, Sb->GetWindowsFailureReason, NULL, NULL);
+
+    T2BufAppendAscii (Summary, "AppleSecureBoot: pol=");
+    if (EFI_ERROR (PolSt)) {
+      T2BufAppendAscii (Summary, "err");
+    } else {
+      T2BufAppendAscii (Summary, "0x");
+      T2BufAppendHex (Summary, Pol, 2);
+    }
+    T2BufAppendAscii (Summary, " fail=");
+    if (EFI_ERROR (FailSt)) {
+      T2BufAppendAscii (Summary, "err");
+    } else {
+      T2BufAppendAscii (Summary, "0x");
+      T2BufAppendHex (Summary, Fail, 2);
+    }
+    T2BufAppendAscii (Summary, " kfail=");
+    if (EFI_ERROR (KFailSt)) {
+      T2BufAppendAscii (Summary, "err");
+    } else {
+      T2BufAppendAscii (Summary, "0x");
+      T2BufAppendHex (Summary, KFail, 2);
+    }
+    T2BufAppendChar (Summary, '\n');
+  }
+
+  // 3. Remaining pre-boot Apple / UEFI security & storage protocols
+  T2LogSimpleProtocolProbe (Report, "APPLE_IMG4_VERIFICATION", &mAppleImg4VerifyProtocolGuid, TRUE);
+  T2LogSimpleProtocolProbe (Report, "APPLE_RESTART_DATA", &mAppleRestartDataProtocolGuid, FALSE);
+  T2LogSimpleProtocolProbe (Report, "APFS_VOLUME_UNLOCK", &mAppleApfsUnlockProtocolGuid, FALSE);
+  T2LogSimpleProtocolProbe (Report, "APPLE_BOOT_POLICY", &mAppleBootPolicyProtocolGuid, TRUE);
+  T2LogSimpleProtocolProbe (Report, "APPLE_OS_INFO", &mAppleOsInfoProtocolGuid, TRUE);
+  T2LogSimpleProtocolProbe (Report, "APPLE_SYSTEM_INFO", &mAppleSystemInfoProtocolGuid, TRUE);
+  T2LogSimpleProtocolProbe (Report, "APPLE_DEBUG_LOG", &mAppleDebugLogProtocolGuid, TRUE);
+  T2LogSimpleProtocolProbe (Report, "EFI_SECURITY_ARCH", &mEfiSecurityArchProtocolGuid, FALSE);
+  T2LogSimpleProtocolProbe (Report, "EFI_SECURITY2_ARCH", &mEfiSecurity2ArchProtocolGuid, FALSE);
+}
+
+STATIC
+VOID
+T2DumpAppleDebugLog (
+  IN OUT T2_REPORT_BUF  *Report,
+  IN OUT T2_REPORT_BUF  *Summary
+  )
+{
+  EFI_STATUS                   Status;
+  APPLE_T2_DEBUG_LOG_PROTOCOL  *DebugLog;
+  CHAR8                        *Chunk;
+  UINT32                       Pos;
+  UINT32                       TotalLost;
+  UINTN                        TotalExtracted;
+  UINTN                        Iter;
+
+  T2BufAppendAscii (Report, "\n[APPLE DEBUG LOG BUFFER]\n");
+
+  DebugLog = NULL;
+  Status   = gBS->LocateProtocol (&mAppleDebugLogProtocolGuid, NULL, (VOID **)&DebugLog);
+  if (EFI_ERROR (Status)
+      || DebugLog == NULL
+      || DebugLog->Revision < APPLE_DEBUG_LOG_MIN_REVISION
+      || DebugLog->ExtractBuffer == NULL)
+  {
+    T2BufAppendAscii (Report, "AppleDebugLog->ExtractBuffer unavailable\n");
+    return;
+  }
+
+  Chunk = NULL;
+  if (EFI_ERROR (gBS->AllocatePool (EfiBootServicesData, 4096U, (VOID **)&Chunk)) || Chunk == NULL) {
+    T2BufAppendAscii (Report, "Out of memory allocating debug log chunk buffer\n");
+    return;
+  }
+
+  Pos            = 0;
+  TotalLost      = 0;
+  TotalExtracted = 0;
+
+  for (Iter = 0; Iter < 64U && TotalExtracted < T2_SEP_DIAG_DEBUG_LOG_CAP; ++Iter) {
+    UINT32  PrevPos;
+    UINTN   ChunkSize;
+    UINT32  Lost;
+    UINTN   Idx;
+
+    PrevPos   = Pos;
+    ChunkSize = 4096U;
+    if (T2_SEP_DIAG_DEBUG_LOG_CAP - TotalExtracted < ChunkSize) {
+      ChunkSize = T2_SEP_DIAG_DEBUG_LOG_CAP - TotalExtracted;
+    }
+    Lost   = 0;
+    Status = DebugLog->ExtractBuffer (&Pos, &ChunkSize, Chunk, &Lost);
+    if (Lost > TotalLost) {
+      TotalLost = Lost;
+    }
+    if (EFI_ERROR (Status) || ChunkSize == 0) {
+      break;
+    }
+    if (ChunkSize > 4096U) {
+      ChunkSize = 4096U;
+    }
+
+    for (Idx = 0; Idx < ChunkSize; ++Idx) {
+      UINT8  B = (UINT8)Chunk[Idx];
+      if (B == '\r') {
+        continue;
+      }
+      if (B == '\n' || B == '\t' || (B >= 0x20U && B <= 0x7EU)) {
+        T2BufAppendChar (Report, (CHAR8)B);
+      } else {
+        T2BufAppendChar (Report, '.');
+      }
+    }
+    TotalExtracted += ChunkSize;
+
+    if (Pos == PrevPos) {
+      break;
+    }
+  }
+
+  gBS->FreePool (Chunk);
+
+  if (TotalExtracted == 0) {
+    T2BufAppendAscii (Report, "(empty, status=0x");
+    T2BufAppendHex (Report, (UINT64)Status, 16);
+    T2BufAppendAscii (Report, ")\n");
+  } else {
+    T2BufAppendAscii (Report, "\n[END APPLE DEBUG LOG: extracted=");
+    T2BufAppendDec (Report, TotalExtracted);
+    T2BufAppendAscii (Report, " bytes, lost=");
+    T2BufAppendDec (Report, TotalLost);
+    T2BufAppendAscii (Report, "]\n");
+  }
+
+  T2BufAppendAscii (Summary, "DebugLog: ");
+  T2BufAppendDec (Summary, TotalExtracted);
+  T2BufAppendAscii (Summary, " bytes (lost=");
+  T2BufAppendDec (Summary, TotalLost);
+  T2BufAppendAscii (Summary, ")\n");
+}
+
+STATIC
 BOOLEAN
 T2IsPrintableAsciiPayload (
   IN CONST UINT8  *Data,
@@ -1487,7 +2118,8 @@ T2IsPrintableAsciiPayload (
   }
 
   for (Index = 0; Index < EffectiveLen; ++Index) {
-    if (Data[Index] < 0x20U || Data[Index] > 0x7EU) {
+    UINT8  B = Data[Index];
+    if (B != '\r' && B != '\n' && B != '\t' && (B < 0x20U || B > 0x7EU)) {
       return FALSE;
     }
   }
@@ -1657,8 +2289,25 @@ T2DumpNvramAllGuids (
         T2BufAppendAscii (Report, "[GetVariable status=0x");
         T2BufAppendHex (Report, (UINT64)Status, 16);
         T2BufAppendAscii (Report, "]\n");
+      } else if (DataSize > 128U && DataSize <= 4096U && T2IsPrintableAsciiPayload (DataBuf, DataSize)) {
+        UINTN  AsciiLen = (DataBuf[DataSize - 1] == 0) ? (DataSize - 1U) : DataSize;
+        UINTN  CharIdx;
+        T2BufAppendAscii (Report, "(full ASCII, ");
+        T2BufAppendDec (Report, AsciiLen);
+        T2BufAppendAscii (Report, " bytes)\n    ");
+        for (CharIdx = 0; CharIdx < AsciiLen; ++CharIdx) {
+          CHAR8  Ch = (CHAR8)DataBuf[CharIdx];
+          if (Ch == '\r') {
+            continue;
+          }
+          T2BufAppendChar (Report, Ch);
+          if (Ch == '\n' && (CharIdx + 1U) < AsciiLen) {
+            T2BufAppendAscii (Report, "    ");
+          }
+        }
+        T2BufAppendChar (Report, '\n');
       } else {
-        UINTN  ShowLen = (DataSize > 64U) ? 64U : DataSize;
+        UINTN  ShowLen = (DataSize > 512U) ? 512U : DataSize;
         T2BufAppendHexBytes (Report, DataBuf, ShowLen);
         if (DataSize > ShowLen) {
           T2BufAppendAscii (Report, " ...");
@@ -2061,9 +2710,10 @@ T2SepDiagEntryPoint (
   EFI_LOADED_IMAGE_PROTOCOL  *LoadedImage;
   T2_SEP_DIAG_CONFIG         Config;
   CHAR8                      *ReportMem;
-  CHAR8                      SummaryMem[1024];
+  CHAR8                      SummaryMem[2048];
   T2_REPORT_BUF              Report;
   T2_REPORT_BUF              Summary;
+  EFI_PCI_IO_PROTOCOL        *SepmPciIo;
   CHAR16                     SavedName[40];
 
   (VOID)SystemTable;
@@ -2114,7 +2764,7 @@ T2SepDiagEntryPoint (
   T2BufInit (&Report, ReportMem, T2_SEP_DIAG_REPORT_CAPACITY);
   T2BufInit (&Summary, SummaryMem, sizeof (SummaryMem));
 
-  T2BufAppendAscii (&Report, "T2SepDiag v0.1.1 - Apple T2 (Gibraltar) UEFI Diagnostic Report\n");
+  T2BufAppendAscii (&Report, "T2SepDiag v0.1.2 - Apple T2 (Gibraltar) UEFI Diagnostic Report\n");
   T2BufAppendAscii (&Report, "Mode: ");
   if (Config.ActionMask == 0) {
     T2BufAppendAscii (&Report, "READ-ONLY\n");
@@ -2129,18 +2779,25 @@ T2SepDiagEntryPoint (
     if ((Config.ActionMask & T2_SEP_ACTION_DRAIN) != 0) {
       T2BufAppendAscii (&Report, " --drain-sep");
     }
+    if ((Config.ActionMask & T2_SEP_ACTION_PING) != 0) {
+      T2BufAppendAscii (&Report, " --ping-sep");
+    }
     T2BufAppendChar (&Report, '\n');
   }
 
-  T2BufAppendAscii (&Summary, "T2SepDiag v0.1.1 (Gibraltar T2)\n");
-  T2BufAppendAscii (&Summary, (Config.ActionMask == 0) ? "Mode: READ-ONLY\n" : "Mode: EXPERIMENTAL SEP RECOVERY\n");
+  T2BufAppendAscii (&Summary, "T2SepDiag v0.1.2 (Gibraltar T2)\n");
+  T2BufAppendAscii (&Summary, (Config.ActionMask == 0) ? "Mode: READ-ONLY\n" : "Mode: EXPERIMENTAL SEP PROBE/RECOVERY\n");
 
+  SepmPciIo = NULL;
+  T2DumpSystemAndConfigTables (&Report);
   T2DumpRtcAndSmc (&Report, &Summary);
-  T2DumpApplePciAndSepm (Config.ActionMask, &Report, &Summary);
+  T2DumpApplePciAndSepm (Config.ActionMask, &SepmPciIo, &Report, &Summary);
+  T2DumpAppleProtocols (SepmPciIo, &Report, &Summary);
+  T2DumpAppleDebugLog (&Report, &Summary);
   T2DumpNvramAllGuids (&Report, &Summary);
 
   if (Report.Truncated) {
-    T2BufAppendAscii (&Summary, "NOTE: Report reached 128KB cap and was truncated.\n");
+    T2BufAppendAscii (&Summary, "NOTE: Report reached 512KB cap and was truncated.\n");
   }
 
   if (!Config.NoFile) {

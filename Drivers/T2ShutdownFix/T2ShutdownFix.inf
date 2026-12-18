@@ -8,7 +8,7 @@
   BASE_NAME                      = T2ShutdownFix
   FILE_GUID                      = 4C6F2E91-7D3A-4B8E-A152-9E4C1B8F30D7
   MODULE_TYPE                    = DXE_RUNTIME_DRIVER
-  VERSION_STRING                 = 0.1.1
+  VERSION_STRING                 = 0.1.2
   ENTRY_POINT                    = T2ShutdownFixEntryPoint
 
 [Sources]

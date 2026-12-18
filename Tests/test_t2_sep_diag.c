@@ -20,11 +20,20 @@ EFI_GUID gEfiPciIoProtocolGuid =
 EFI_GUID gEfiSimpleFileSystemProtocolGuid =
   { 0x964E5B22, 0x6459, 0x11D2, { 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B } };
 
-static const EFI_GUID kSysInfoGuid   = APPLE_T2_SYSTEM_INFO_PROTOCOL_GUID;
-static const EFI_GUID kGebkGuid      = APPLE_T2_GEBK_PROTOCOL_GUID;
-static const EFI_GUID kSmcIoGuid     = APPLE_T2_SMC_IO_PROTOCOL_GUID;
-static const EFI_GUID kRtcRamGuid    = APPLE_T2_RTC_RAM_PROTOCOL_GUID;
-static const EFI_GUID kDebugLogGuid  = APPLE_T2_DEBUG_LOG_PROTOCOL_GUID;
+static const EFI_GUID kSysInfoGuid    = APPLE_T2_SYSTEM_INFO_PROTOCOL_GUID;
+static const EFI_GUID kOsInfoGuid     = APPLE_T2_OS_INFO_PROTOCOL_GUID;
+static const EFI_GUID kGebkGuid       = APPLE_T2_GEBK_PROTOCOL_GUID;
+static const EFI_GUID kSmcIoGuid      = APPLE_T2_SMC_IO_PROTOCOL_GUID;
+static const EFI_GUID kRtcRamGuid     = APPLE_T2_RTC_RAM_PROTOCOL_GUID;
+static const EFI_GUID kDebugLogGuid   = APPLE_T2_DEBUG_LOG_PROTOCOL_GUID;
+static const EFI_GUID kSepProtoGuid   = APPLE_T2_SEP_PROTOCOL_GUID;
+static const EFI_GUID kSecureBootGuid = APPLE_T2_SECURE_BOOT_PROTOCOL_GUID;
+static const EFI_GUID kImg4VerifyGuid = APPLE_T2_IMG4_VERIFICATION_PROTOCOL_GUID;
+static const EFI_GUID kRestartDataGuid = APPLE_T2_RESTART_DATA_PROTOCOL_GUID;
+static const EFI_GUID kApfsUnlockGuid = APPLE_T2_APFS_UNLOCK_PROTOCOL_GUID;
+static const EFI_GUID kBootPolicyGuid = APPLE_T2_BOOT_POLICY_PROTOCOL_GUID;
+static const EFI_GUID kSecArchGuid    = T2_EFI_SECURITY_ARCH_PROTOCOL_GUID;
+static const EFI_GUID kSec2ArchGuid   = T2_EFI_SECURITY2_ARCH_PROTOCOL_GUID;
 
 static const EFI_GUID kAppleBootGuid       = APPLE_BOOT_VARIABLE_GUID;
 static const EFI_GUID kAppleSecureBootGuid = APPLE_SECURE_BOOT_VARIABLE_GUID;
@@ -71,7 +80,7 @@ typedef struct {
   EFI_GUID     Guid;
   CHAR16       Name[64];
   UINT32       Attrs;
-  UINT8        Data[128];
+  UINT8        Data[512];
   UINTN        DataSize;
   BOOLEAN      IsSensitive;
 } MOCK_NVRAM_ITEM;
@@ -88,7 +97,30 @@ typedef struct {
   UINT8    SmcEfbs;
   BOOLEAN  HasRtcRam;
   UINT8    RtcWlf[4];
+  UINT8    RtcHibMagic[4];
+  BOOLEAN  HasRtcHibMagic;
+  int      RtcForbiddenKeyReads;
   BOOLEAN  HasDebugLog;
+  char     DebugLogData[512];
+  UINT32   DebugLogLost;
+  BOOLEAN  DebugLogStallPos;
+  BOOLEAN  HasSepProto;
+  VOID     *SepProtoPciIoOverride;
+  EFI_STATUS SepSendStatus;
+  EFI_STATUS SepRecvStatus;
+  UINT64   SepReplyMsg;
+  UINT64   SepLastSentMsg;
+  UINT8    SepLastRecvEp;
+  int      SepSendCalls;
+  int      SepRecvCalls;
+  BOOLEAN  HasSecureBoot;
+  UINT8    SbPolicy;
+  UINT8    SbFailReason;
+  UINT8    SbKernelFailReason;
+  UINT8    SbWinPolicy;
+  UINT8    SbWinFailReason;
+  BOOLEAN  HasExtraAppleProtos;
+  int      ApfsUnlockHandleCount;
   BOOLEAN  HasTime;
   EFI_TIME Now;
 
@@ -426,11 +458,21 @@ static EFI_STATUS EFIAPI
 MockRtcRead (APPLE_T2_RTC_RAM_PROTOCOL *This, UINT8 *Buf, UINTN Size, UINTN Addr)
 {
   (VOID)This;
-  if (Addr != APPLE_RTC_WLF_OFFSET || Size != APPLE_RTC_WLF_SIZE) {
-    return EFI_NOT_FOUND;
+  if (Addr == APPLE_RTC_WLF_OFFSET && Size == APPLE_RTC_WLF_SIZE) {
+    memcpy (Buf, gEnv.RtcWlf, 4);
+    return EFI_SUCCESS;
   }
-  memcpy (Buf, gEnv.RtcWlf, 4);
-  return EFI_SUCCESS;
+  if (Addr == APPLE_RTC_HIBERNATE_MAGIC_OFFSET && Size == APPLE_RTC_HIBERNATE_MAGIC_SIZE) {
+    if (!gEnv.HasRtcHibMagic) {
+      return EFI_NOT_FOUND;
+    }
+    memcpy (Buf, gEnv.RtcHibMagic, 4);
+    return EFI_SUCCESS;
+  }
+  if (Addr >= 0x84U && Addr < 0xB0U) {
+    gEnv.RtcForbiddenKeyReads++;
+  }
+  return EFI_NOT_FOUND;
 }
 
 static EFI_STATUS EFIAPI
@@ -441,11 +483,76 @@ MockDebugLogPrint (CONST CHAR8 *Msg)
   return EFI_SUCCESS;
 }
 
+static EFI_STATUS EFIAPI
+MockDebugLogExtract (UINT32 *Position, UINTN *BufferSize, CHAR8 *Buffer, UINT32 *LostCharacters)
+{
+  UINTN Total = strlen (gEnv.DebugLogData);
+  if (LostCharacters != NULL) {
+    *LostCharacters = gEnv.DebugLogLost;
+  }
+  if (Position == NULL || BufferSize == NULL || *Position >= Total) {
+    return (EFI_ERROR_BIT | 31U); // EFI_END_OF_FILE
+  }
+  UINTN Rem = Total - *Position;
+  UINTN Copy = (Rem > 32U) ? 32U : Rem; // Force multi-chunk extraction in tests
+  if (Copy > *BufferSize) {
+    Copy = *BufferSize;
+  }
+  if (Buffer != NULL) {
+    memcpy (Buffer, gEnv.DebugLogData + *Position, Copy);
+  }
+  *BufferSize = Copy;
+  if (!gEnv.DebugLogStallPos) {
+    *Position += (UINT32)Copy;
+  }
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI
+MockSepSendMessage (APPLE_T2_SEP_PROTOCOL *This, CONST UINT64 *Message, UINT32 TimeoutMs)
+{
+  (VOID)This;
+  assert (Message != NULL && TimeoutMs == T2_SEP_DIAG_PING_TIMEOUT_MS);
+  gEnv.SepSendCalls++;
+  gEnv.SepLastSentMsg = *Message;
+  return gEnv.SepSendStatus;
+}
+
+static EFI_STATUS EFIAPI
+MockSepRecvMessage (APPLE_T2_SEP_PROTOCOL *This, UINT64 *Message, UINT8 Endpoint, UINT32 TimeoutMs)
+{
+  (VOID)This;
+  assert (Message != NULL && TimeoutMs == T2_SEP_DIAG_PING_TIMEOUT_MS);
+  gEnv.SepRecvCalls++;
+  gEnv.SepLastRecvEp = Endpoint;
+  *Message           = gEnv.SepReplyMsg;
+  return gEnv.SepRecvStatus;
+}
+
+static EFI_STATUS EFIAPI MockSbGetPolicy (APPLE_T2_SECURE_BOOT_PROTOCOL *This, UINT8 *Val) { (VOID)This; *Val = gEnv.SbPolicy; return EFI_SUCCESS; }
+static EFI_STATUS EFIAPI MockSbGetFail (APPLE_T2_SECURE_BOOT_PROTOCOL *This, UINT8 *Val) { (VOID)This; *Val = gEnv.SbFailReason; return EFI_SUCCESS; }
+static EFI_STATUS EFIAPI MockSbGetKFail (APPLE_T2_SECURE_BOOT_PROTOCOL *This, UINT8 *Val) { (VOID)This; *Val = gEnv.SbKernelFailReason; return EFI_SUCCESS; }
+static EFI_STATUS EFIAPI MockSbGetWinPol (APPLE_T2_SECURE_BOOT_PROTOCOL *This, UINT8 *Val) { (VOID)This; *Val = gEnv.SbWinPolicy; return EFI_SUCCESS; }
+static EFI_STATUS EFIAPI MockSbGetWinFail (APPLE_T2_SECURE_BOOT_PROTOCOL *This, UINT8 *Val) { (VOID)This; *Val = gEnv.SbWinFailReason; return EFI_SUCCESS; }
+
 static APPLE_T2_SYSTEM_INFO_PROTOCOL  gMockSysInfo  = { 1, MockIsGibraltar };
+static APPLE_T2_OS_INFO_PROTOCOL      gMockOsInfo   = { 2, NULL, NULL };
 static APPLE_T2_GEBK_PROTOCOL         gMockGebk     = { 1, NULL, MockGebkGetKey, NULL };
 static APPLE_T2_SMC_IO_PROTOCOL       gMockSmcIo    = { 1, MockSmcRead, NULL };
 static APPLE_T2_RTC_RAM_PROTOCOL      gMockRtcRam   = { NULL, MockRtcRead, NULL };
-static APPLE_T2_DEBUG_LOG_PROTOCOL    gMockDebugLog = { 0x10000, MockDebugLogPrint, NULL, NULL, NULL };
+static APPLE_T2_DEBUG_LOG_PROTOCOL    gMockDebugLog = { 0x10000, MockDebugLogPrint, MockDebugLogExtract, NULL, NULL };
+static APPLE_T2_SEP_PROTOCOL          gMockSepProto = { 0x10000, NULL, NULL, NULL, NULL, MockSepSendMessage, MockSepRecvMessage };
+static APPLE_T2_SECURE_BOOT_PROTOCOL  gMockSbProto  = {
+  0x10000, NULL, NULL, NULL,
+  MockSbGetPolicy, MockSbGetFail, NULL, MockSbGetKFail, NULL,
+  NULL, NULL, MockSbGetWinPol, MockSbGetWinFail, NULL
+};
+static UINTN gMockSimpleProtoRev = 0x10000;
+static CHAR16 gMockFirmwareVendor[] = L"Apple";
+static EFI_CONFIGURATION_TABLE gMockConfigTables[2] = {
+  { APPLE_T2_SYSTEM_INFO_PROTOCOL_GUID, (VOID *)0x11110000 },
+  { APPLE_T2_SEP_PROTOCOL_GUID,         (VOID *)0x22220000 }
+};
 
 static EFI_FILE_PROTOCOL  gMockRootDir;
 static EFI_FILE_PROTOCOL  gMockEfiDir;
@@ -676,7 +783,53 @@ MockLocateProtocol (EFI_GUID *Protocol, VOID *Reg, VOID **Interface)
     *Interface = &gMockDebugLog;
     return EFI_SUCCESS;
   }
+  if (CompareGuid (Protocol, &kSepProtoGuid)) {
+    if (!gEnv.HasSepProto) return EFI_NOT_FOUND;
+    gMockSepProto.PciIo = gEnv.SepProtoPciIoOverride;
+    *Interface          = &gMockSepProto;
+    return EFI_SUCCESS;
+  }
+  if (CompareGuid (Protocol, &kSecureBootGuid)) {
+    if (!gEnv.HasSecureBoot) return EFI_NOT_FOUND;
+    *Interface = &gMockSbProto;
+    return EFI_SUCCESS;
+  }
+  if (gEnv.HasExtraAppleProtos
+      && (CompareGuid (Protocol, &kOsInfoGuid)
+          || CompareGuid (Protocol, &kImg4VerifyGuid)
+          || CompareGuid (Protocol, &kRestartDataGuid)
+          || CompareGuid (Protocol, &kApfsUnlockGuid)
+          || CompareGuid (Protocol, &kBootPolicyGuid)
+          || CompareGuid (Protocol, &kSecArchGuid)
+          || CompareGuid (Protocol, &kSec2ArchGuid)))
+  {
+    *Interface = CompareGuid (Protocol, &kOsInfoGuid) ? (VOID *)&gMockOsInfo : (VOID *)&gMockSimpleProtoRev;
+    return EFI_SUCCESS;
+  }
   return EFI_NOT_FOUND;
+}
+
+static EFI_STATUS EFIAPI
+MockProtocolsPerHandle (EFI_HANDLE Handle, EFI_GUID ***ProtocolBuffer, UINTN *ProtocolBufferCount)
+{
+  uintptr_t Idx = (uintptr_t)Handle - 0x2000U;
+  if (Idx >= (uintptr_t)gEnv.PciCount) {
+    return EFI_NOT_FOUND;
+  }
+  UINT16 Did = GetCfg16 (&gEnv.PciDevs[Idx], 0x02);
+  UINTN  Cnt = (Did == APPLE_T2_PCI_DEVICE_SEPM && gEnv.HasSepProto) ? 2U : 1U;
+  EFI_GUID **Arr = NULL;
+  EFI_STATUS St = MockAllocatePool (EfiBootServicesData, Cnt * sizeof (EFI_GUID *), (VOID **)&Arr);
+  if (EFI_ERROR (St)) {
+    return St;
+  }
+  Arr[0] = &gEfiPciIoProtocolGuid;
+  if (Cnt == 2U) {
+    Arr[1] = (EFI_GUID *)(uintptr_t)&kSepProtoGuid;
+  }
+  *ProtocolBuffer      = Arr;
+  *ProtocolBufferCount = Cnt;
+  return EFI_SUCCESS;
 }
 
 static EFI_STATUS EFIAPI
@@ -709,6 +862,26 @@ MockLocateHandleBuffer (EFI_LOCATE_SEARCH_TYPE SearchType, EFI_GUID *Protocol, V
       Arr[i] = (EFI_HANDLE)(uintptr_t)(0xE510 + i);
     }
     *NoHandles = (UINTN)gEnv.ExtraEspCount;
+    *Buffer    = Arr;
+    return EFI_SUCCESS;
+  }
+  if (CompareGuid (Protocol, &kSepProtoGuid) && gEnv.HasSepProto) {
+    EFI_HANDLE *Arr = NULL;
+    EFI_STATUS St = MockAllocatePool (EfiBootServicesData, sizeof (EFI_HANDLE), (VOID **)&Arr);
+    if (EFI_ERROR (St)) return St;
+    Arr[0]     = (EFI_HANDLE)0x2002;
+    *NoHandles = 1U;
+    *Buffer    = Arr;
+    return EFI_SUCCESS;
+  }
+  if (CompareGuid (Protocol, &kApfsUnlockGuid) && gEnv.ApfsUnlockHandleCount > 0) {
+    EFI_HANDLE *Arr = NULL;
+    EFI_STATUS St = MockAllocatePool (EfiBootServicesData, (UINTN)gEnv.ApfsUnlockHandleCount * sizeof (EFI_HANDLE), (VOID **)&Arr);
+    if (EFI_ERROR (St)) return St;
+    for (int i = 0; i < gEnv.ApfsUnlockHandleCount; ++i) {
+      Arr[i] = (EFI_HANDLE)(uintptr_t)(0x4000 + i);
+    }
+    *NoHandles = (UINTN)gEnv.ApfsUnlockHandleCount;
     *Buffer    = Arr;
     return EFI_SUCCESS;
   }
@@ -978,6 +1151,7 @@ ResetEnv (const CHAR16 *LoadOptions)
   gMockBS.LocateProtocol     = MockLocateProtocol;
   gMockBS.LocateHandleBuffer = MockLocateHandleBuffer;
   gMockBS.HandleProtocol     = MockHandleProtocol;
+  gMockBS.ProtocolsPerHandle = MockProtocolsPerHandle;
   gMockBS.WaitForEvent       = MockWaitForEvent;
   gMockBS.Stall              = MockStall;
 
@@ -985,8 +1159,13 @@ ResetEnv (const CHAR16 *LoadOptions)
   gMockRT.GetVariable         = MockGetVariable;
   gMockRT.GetNextVariableName = MockGetNextVariableName;
 
-  gMockST.ConIn  = &gMockConIn;
-  gMockST.ConOut = &gMockConOut;
+  gMockST.Hdr.Revision         = 0x0002001E;
+  gMockST.FirmwareVendor       = gMockFirmwareVendor;
+  gMockST.FirmwareRevision     = 0x00010002;
+  gMockST.ConIn                = &gMockConIn;
+  gMockST.ConOut               = &gMockConOut;
+  gMockST.NumberOfTableEntries = 2U;
+  gMockST.ConfigurationTable   = gMockConfigTables;
 
   gBS = &gMockBS;
   gRT = &gMockRT;
@@ -1015,6 +1194,10 @@ test_parse_load_options (void)
   const CHAR16 Opts3[10] = { L'-', L'-', L'n', L'o', L'-', L'p', L'a', L'u', L's', L'e' };
   T2SepDiagParseLoadOptions (Opts3, sizeof (Opts3), &Cfg);
   assert (Cfg.NoPause && Cfg.ActionMask == 0);
+
+  const CHAR16 Opts4[] = L"--ping-sep --no-pause";
+  T2SepDiagParseLoadOptions (Opts4, sizeof (Opts4), &Cfg);
+  assert (Cfg.ActionMask == T2_SEP_ACTION_PING && Cfg.NoPause && !Cfg.DryRun);
 
   printf ("PASS: test_parse_load_options\n");
 }
@@ -1386,6 +1569,101 @@ test_sepm_bar4_packed_index_and_mem_read_error (void)
   printf ("PASS: test_sepm_bar4_packed_index_and_mem_read_error\n");
 }
 
+static void
+test_full_preboot_dump_and_ping_sep (void)
+{
+  // Case A: Read-only full pre-boot dump captures system tables, RTC 'AAPL' check without
+  // reading key bytes, EFI_SEP_PROTOCOL + PciIo match, AppleSecureBoot queries,
+  // ProtocolsPerHandle, 256-byte SEPM/BCE PCI config, AppleDebugLog buffer, and full >128B XML NVRAM.
+  ResetEnv (L"--no-pause");
+  gEnv.HasRtcHibMagic      = TRUE;
+  memcpy (gEnv.RtcHibMagic, "AAPL", 4);
+  gEnv.HasSepProto         = TRUE;
+  gEnv.HasSecureBoot       = TRUE;
+  gEnv.SbPolicy            = 0x00;
+  gEnv.SbFailReason        = 0x00;
+  gEnv.SbKernelFailReason  = 0x02;
+  gEnv.SbWinPolicy         = 0x00;
+  gEnv.SbWinFailReason     = 0x00;
+  gEnv.HasExtraAppleProtos = TRUE;
+  gEnv.ApfsUnlockHandleCount = 2;
+  snprintf (gEnv.DebugLogData, sizeof (gEnv.DebugLogData),
+            "#[EB|LOG:INIT] T2 preboot line 1\r\n#[EB|H:NOT] T2 preboot line 2\n");
+  gEnv.DebugLogLost = 3U;
+
+  AddMockPciDev (0x02, 0x00, 0x01, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_BCE);
+  MOCK_PCI_DEV *Sepm = AddMockPciDev (0x02, 0x00, 0x02, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_SEPM);
+  gEnv.SepProtoPciIoOverride = &Sepm->Proto;
+
+  const char LongDiagXml[] =
+    "<dict ID=\"0\"><key>SystemUsed</key><integer size=\"32\">0x0</integer>"
+    "<key>BridgeOSBootCount</key><integer size=\"32\">0x2A</integer>"
+    "<key>TrailingMarker</key><string>END_OF_BRIDGEOS_NVRAM_DIAGS</string></dict>";
+  assert (sizeof (LongDiagXml) > 128U);
+  AddMockNvram (&kAppleSecureBootGuid, L"BridgeOSNVRAMDiags", LongDiagXml, sizeof (LongDiagXml), FALSE);
+
+  EFI_STATUS St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_SUCCESS);
+  assert (gEnv.SepSendCalls == 0 && gEnv.SepRecvCalls == 0); // Read-only mode MUST NOT ping SEP
+  assert (gEnv.RtcForbiddenKeyReads == 0);
+  assert (gEnv.PoolAllocCount == gEnv.PoolFreeCount);
+
+  assert (strstr (gEnv.SavedReport, "T2SepDiag v0.1.2") != NULL);
+  assert (strstr (gEnv.SavedReport, "FirmwareVendor: Apple") != NULL);
+  assert (strstr (gEnv.SavedReport, "ConfigurationTables (2):") != NULL);
+  assert (strstr (gEnv.SavedReport, "Hibernate Magic (0x80..0x83): present ('AAPL')") != NULL);
+  assert (strstr (gEnv.SavedReport, "EFI_SEP_PROTOCOL (307F4965-...): present") != NULL);
+  assert (strstr (gEnv.SavedReport, "(matches-SEPM)") != NULL);
+  assert (strstr (gEnv.SavedReport, "APPLE_SECURE_BOOT_PROTOCOL: present") != NULL);
+  assert (strstr (gEnv.SavedReport, "GetKernelFailureReason: status=0x0000000000000000 val=0x02") != NULL);
+  assert (strstr (gEnv.SavedReport, "APFS_VOLUME_UNLOCK") != NULL);
+  assert (strstr (gEnv.SavedReport, "handles=2") != NULL);
+  assert (strstr (gEnv.SavedReport, "Protocols (2):") != NULL);
+  assert (strstr (gEnv.SavedReport, "(AppleSepProtocol)") != NULL);
+  assert (strstr (gEnv.SavedReport, "PCI Config (0x00..0xFF):") != NULL);
+  assert (strstr (gEnv.SavedReport, "0xF0:") != NULL);
+  assert (strstr (gEnv.SavedReport, "#[EB|LOG:INIT] T2 preboot line 1") != NULL);
+  assert (strstr (gEnv.SavedReport, "#[EB|H:NOT] T2 preboot line 2") != NULL);
+  assert (strstr (gEnv.SavedReport, "lost=3") != NULL);
+  assert (strstr (gEnv.SavedReport, "END_OF_BRIDGEOS_NVRAM_DIAGS") != NULL);
+  assert (strstr (gEnv.ConsoleBuf, "EFI_SEP_PROTOCOL: present") != NULL);
+  assert (strstr (gEnv.ConsoleBuf, "AppleSecureBoot: pol=0x00 fail=0x00 kfail=0x02") != NULL);
+
+  // Case B: Opt-in --ping-sep sends EP 0 NOP and logs reply + AFTER BAR4
+  ResetEnv (L"--ping-sep --no-file --no-pause");
+  gEnv.HasSepProto   = TRUE;
+  gEnv.SepSendStatus = EFI_SUCCESS;
+  gEnv.SepRecvStatus = EFI_SUCCESS;
+  gEnv.SepReplyMsg   = 0x0000000000010100ULL;
+  Sepm = AddMockPciDev (0x02, 0x00, 0x02, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_SEPM);
+  gEnv.SepProtoPciIoOverride = &Sepm->Proto;
+
+  St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_SUCCESS);
+  assert (gEnv.SepSendCalls == 1 && gEnv.SepRecvCalls == 1);
+  assert (gEnv.SepLastSentMsg == APPLE_T2_SEP_NOP_MSG);
+  assert (gEnv.SepLastRecvEp == APPLE_T2_SEP_EP_CONTROL);
+  assert (strstr (gEnv.ConsoleBuf, "Action --ping-sep: recv=0x0000000000000000 reply=0x0000000000010100") != NULL);
+  assert (strstr (gEnv.ConsoleBuf, "SEPM BAR4 (AFTER):") != NULL);
+  assert (gEnv.PoolAllocCount == gEnv.PoolFreeCount);
+
+  // Case C: --ping-sep when SendMessage fails skips ReceiveMessage cleanly + DebugLog stalled Position guard
+  ResetEnv (L"--ping-sep --no-file --no-pause");
+  gEnv.HasSepProto      = TRUE;
+  gEnv.SepSendStatus    = EFI_DEVICE_ERROR;
+  gEnv.DebugLogStallPos = TRUE;
+  snprintf (gEnv.DebugLogData, sizeof (gEnv.DebugLogData), "stalled-buffer-test-data-0123456789abcdef");
+  AddMockPciDev (0x02, 0x00, 0x02, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_SEPM);
+
+  St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_SUCCESS);
+  assert (gEnv.SepSendCalls == 1 && gEnv.SepRecvCalls == 0);
+  assert (strstr (gEnv.ConsoleBuf, "Action --ping-sep: send err=0x8000000000000007") != NULL);
+  assert (gEnv.PoolAllocCount == gEnv.PoolFreeCount);
+
+  printf ("PASS: test_full_preboot_dump_and_ping_sep\n");
+}
+
 int
 main (void)
 {
@@ -1401,6 +1679,7 @@ main (void)
   test_fallback_filename_verbose_and_pause ();
   test_esp_fallback_when_device_handle_unsupported ();
   test_sepm_bar4_packed_index_and_mem_read_error ();
+  test_full_preboot_dump_and_ping_sep ();
   printf ("All T2SepDiag host unit tests passed.\n");
   return 0;
 }

@@ -45,8 +45,16 @@
 #define APPLE_T2_SEPM_INT_MASK          0x00000005U
 
 // boot.efi EB.WL.WLF RTC CMOS offset and record size.
-#define APPLE_RTC_WLF_OFFSET            0xB0U
-#define APPLE_RTC_WLF_SIZE              4U
+#define APPLE_RTC_HIBERNATE_MAGIC_OFFSET  0x80U
+#define APPLE_RTC_HIBERNATE_MAGIC_SIZE    4U
+#define APPLE_RTC_WLF_OFFSET              0xB0U
+#define APPLE_RTC_WLF_SIZE                4U
+
+// Apple T2 SEP AKF endpoint numbers and EP0 Control NOP message
+// (verified in macOS 26.7.3 apfs.efi and AppleSEPManager.kext AppleSEPControl::cmsgNOP).
+#define APPLE_T2_SEP_EP_CONTROL           0U
+#define APPLE_T2_SEP_EP_SKS               7U
+#define APPLE_T2_SEP_NOP_MSG              0x0000000000000100ULL
 
 #define APPLE_DEBUG_LOG_MIN_REVISION    0x10000U
 
@@ -191,17 +199,119 @@ EFI_STATUS
 
 typedef
 EFI_STATUS
+(EFIAPI *APPLE_T2_DEBUG_LOG_EXTRACT_BUFFER)(
+  IN OUT UINT32  *Position,
+  IN OUT UINTN   *BufferSize,
+  OUT    CHAR8   *Buffer          OPTIONAL,
+  OUT    UINT32  *LostCharacters  OPTIONAL
+  );
+
+typedef
+EFI_STATUS
 (EFIAPI *APPLE_T2_DEBUG_LOG_WRITE_FILES)(
   VOID
   );
 
 typedef struct {
-  UINTN                           Revision;
-  APPLE_T2_DEBUG_LOG_PRINT        Print;          // offset 0x08
-  VOID                            *ExtractBuffer;  // offset 0x10
-  APPLE_T2_DEBUG_LOG_WRITE_FILES  WriteFiles;      // offset 0x18
-  VOID                            *SetupFiles;     // offset 0x20
+  UINTN                               Revision;
+  APPLE_T2_DEBUG_LOG_PRINT            Print;          // offset 0x08
+  APPLE_T2_DEBUG_LOG_EXTRACT_BUFFER   ExtractBuffer;  // offset 0x10
+  APPLE_T2_DEBUG_LOG_WRITE_FILES      WriteFiles;     // offset 0x18
+  VOID                                *SetupFiles;    // offset 0x20
 } APPLE_T2_DEBUG_LOG_PROTOCOL;
+
+// Apple T2 EFI SEP protocol (verified in apfs.efi 0x78923, 0x78c8f, 0x81226..0x812ec).
+// 307F4965-33E3-4ABA-9A1A-0010D0ABA328
+#define APPLE_T2_SEP_PROTOCOL_GUID \
+  { 0x307F4965, 0x33E3, 0x4ABA, { 0x9A, 0x1A, 0x00, 0x10, 0xD0, 0xAB, 0xA3, 0x28 } }
+
+typedef struct APPLE_T2_SEP_PROTOCOL_ APPLE_T2_SEP_PROTOCOL;
+
+typedef
+EFI_STATUS
+(EFIAPI *APPLE_T2_SEP_SET_OOL_BUFFER)(
+  IN APPLE_T2_SEP_PROTOCOL  *This,
+  IN VOID                   *Buffer,
+  IN UINTN                  Size,
+  IN UINT8                  Endpoint
+  );
+
+typedef
+EFI_STATUS
+(EFIAPI *APPLE_T2_SEP_SEND_MESSAGE)(
+  IN APPLE_T2_SEP_PROTOCOL  *This,
+  IN CONST UINT64           *Message,
+  IN UINT32                 TimeoutMs
+  );
+
+typedef
+EFI_STATUS
+(EFIAPI *APPLE_T2_SEP_RECEIVE_MESSAGE)(
+  IN  APPLE_T2_SEP_PROTOCOL  *This,
+  OUT UINT64                 *Message,
+  IN  UINT8                  Endpoint,
+  IN  UINT32                 TimeoutMs
+  );
+
+struct APPLE_T2_SEP_PROTOCOL_ {
+  UINT64                         Revision;             // offset 0x00
+  VOID                           *PciIo;               // offset 0x08 (EFI_PCI_IO_PROTOCOL *)
+  VOID                           *Reserved10;          // offset 0x10
+  APPLE_T2_SEP_SET_OOL_BUFFER    SetOolReceiveBuffer;  // offset 0x18
+  APPLE_T2_SEP_SET_OOL_BUFFER    SetOolSendBuffer;     // offset 0x20
+  APPLE_T2_SEP_SEND_MESSAGE      SendMessage;          // offset 0x28
+  APPLE_T2_SEP_RECEIVE_MESSAGE   ReceiveMessage;       // offset 0x30
+};
+
+// Apple Secure Boot protocol (OpenCorePkg AppleSecureBoot.h, boot.efi 0xaa630).
+// 24B73556-2197-4702-82A8-3E1337DAFBF2
+#define APPLE_T2_SECURE_BOOT_PROTOCOL_GUID \
+  { 0x24B73556, 0x2197, 0x4702, { 0x82, 0xA8, 0x3E, 0x13, 0x37, 0xDA, 0xFB, 0xF2 } }
+
+typedef struct APPLE_T2_SECURE_BOOT_PROTOCOL_ APPLE_T2_SECURE_BOOT_PROTOCOL;
+
+typedef
+EFI_STATUS
+(EFIAPI *APPLE_T2_SB_GET_UINT8)(
+  IN  APPLE_T2_SECURE_BOOT_PROTOCOL  *This,
+  OUT UINT8                          *Value
+  );
+
+struct APPLE_T2_SECURE_BOOT_PROTOCOL_ {
+  UINTN                  Revision;                 // offset 0x00
+  VOID                   *SetAvailability;         // offset 0x08
+  VOID                   *VerifyImg4ByPath;        // offset 0x10
+  VOID                   *VerifyImg4;              // offset 0x18
+  APPLE_T2_SB_GET_UINT8  GetPolicy;                // offset 0x20
+  APPLE_T2_SB_GET_UINT8  GetFailureReason;         // offset 0x28
+  VOID                   *SetFailureReason;        // offset 0x30
+  APPLE_T2_SB_GET_UINT8  GetKernelFailureReason;   // offset 0x38
+  VOID                   *SetKernelFailureReason;  // offset 0x40
+  VOID                   *VerifyWindowsByPath;     // offset 0x48
+  VOID                   *VerifyWindows;           // offset 0x50
+  APPLE_T2_SB_GET_UINT8  GetWindowsPolicy;         // offset 0x58
+  APPLE_T2_SB_GET_UINT8  GetWindowsFailureReason;  // offset 0x60
+  VOID                   *SetWindowsFailureReason; // offset 0x68
+};
+
+// Additional Apple / UEFI pre-boot protocol GUIDs (verified in boot.efi, apfs.efi, and EDK2).
+#define APPLE_T2_IMG4_VERIFICATION_PROTOCOL_GUID \
+  { 0x8ECE08D8, 0xA6D4, 0x430B, { 0xA7, 0xB0, 0x2D, 0xF3, 0x18, 0xE7, 0x88, 0x4A } }
+
+#define APPLE_T2_RESTART_DATA_PROTOCOL_GUID \
+  { 0x03B99B90, 0xECCF, 0x451D, { 0x80, 0x9E, 0x83, 0x41, 0xFC, 0xB8, 0x30, 0xAC } }
+
+#define APPLE_T2_APFS_UNLOCK_PROTOCOL_GUID \
+  { 0x59D76AE4, 0x37E3, 0x55A7, { 0xB4, 0x60, 0xEF, 0x13, 0xD4, 0x6E, 0x60, 0x20 } }
+
+#define APPLE_T2_BOOT_POLICY_PROTOCOL_GUID \
+  { 0x62257758, 0x350C, 0x4D0A, { 0xB0, 0xBD, 0xF6, 0xBE, 0x2E, 0x1E, 0x27, 0x2C } }
+
+#define T2_EFI_SECURITY_ARCH_PROTOCOL_GUID \
+  { 0xA46423E3, 0x4617, 0x49F1, { 0xB9, 0xFF, 0xD1, 0xBF, 0xA9, 0x11, 0x58, 0x39 } }
+
+#define T2_EFI_SECURITY2_ARCH_PROTOCOL_GUID \
+  { 0x94AB2F58, 0x1438, 0x4EF1, { 0x91, 0x52, 0x18, 0x94, 0x1A, 0x3A, 0x0E, 0x68 } }
 
 // LoginWindow named-event GUIDs (boot.efi 0xa99c8 / 0xa99d8).
 #define APPLE_EFI_LOGIN_WINDOW_ENTER_GUID \
