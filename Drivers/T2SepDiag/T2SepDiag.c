@@ -206,6 +206,8 @@ T2SepDiagParseLoadOptions (
       Config->ActionMask |= T2_SEP_ACTION_FLR;
     } else if (T2TokenEqualsAscii (&Options[Start], Len, "--ping-sep")) {
       Config->ActionMask |= T2_SEP_ACTION_PING;
+    } else if (T2TokenEqualsAscii (&Options[Start], Len, "--probe-ep7")) {
+      Config->ActionMask |= T2_SEP_ACTION_PROBE_EP7;
     } else if (T2TokenEqualsAscii (&Options[Start], Len, "--dry-run")) {
       Config->DryRun = TRUE;
     } else if (T2TokenEqualsAscii (&Options[Start], Len, "--no-file")) {
@@ -254,6 +256,7 @@ T2SepDiagShouldRedactVar (
     "serial",
     "srnm",
     "ssn",
+    "battery-health",
     "mlb",
     "rom",
     "system-id"
@@ -1382,6 +1385,277 @@ T2RunSepPingAction (
 }
 
 STATIC
+UINT32
+T2ReadU32Le (
+  IN CONST UINT8  *Bytes
+  )
+{
+  return (UINT32)Bytes[0]
+         | ((UINT32)Bytes[1] << 8)
+         | ((UINT32)Bytes[2] << 16)
+         | ((UINT32)Bytes[3] << 24);
+}
+
+STATIC
+UINT64
+T2ReadU64Le (
+  IN CONST UINT8  *Bytes
+  )
+{
+  return (UINT64)T2ReadU32Le (Bytes)
+         | ((UINT64)T2ReadU32Le (Bytes + 4) << 32);
+}
+
+STATIC
+VOID
+T2RunSepProbeEp7Action (
+  IN OUT T2_REPORT_BUF  *Report,
+  IN OUT T2_REPORT_BUF  *Summary
+  )
+{
+  // Read-only SKS EP 7 IPC_GET_CAPABILITIES (cmd=0x4D, header_version=1, query=1) wire payload.
+  // Verified against macOS 26.7.3 apfs.efi (0x8646e..0x86534) and AppleKeyStore (__ipc_get_capabilities).
+  STATIC CONST UINT8  kSksGetCapWire[APPLE_T2_SEP_SKS_GET_CAP_WIRE_LEN] = {
+    0x48U, 0x00U, 0x00U, 0x00U,
+    0x35U, 0xC6U, 0xC3U, 0x40U, 0xDDU, 0xADU, 0x95U, 0xA8U,
+    0x6DU, 0xE2U, 0x52U, 0x55U, 0xE4U, 0x5DU, 0xCAU, 0xFAU,
+    0x01U, 0x00U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x00U,
+    0x01U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x00U
+  };
+
+  EFI_STATUS             Status;
+  EFI_STATUS             LastRecvStatus;
+  APPLE_T2_SEP_PROTOCOL  *Sep;
+  EFI_PCI_IO_PROTOCOL    *SepPciIo;
+  VOID                   *SendBuf;
+  VOID                   *RecvBuf;
+  UINT64                 TxMsg;
+  UINT64                 RxMsg;
+  UINT64                 LastRxMsg;
+  UINTN                  ReplyIdx;
+  BOOLEAN                MatchedReply;
+  UINT16                 MatchedLen;
+
+  Sep    = NULL;
+  Status = gBS->LocateProtocol (&mAppleSepProtocolGuid, NULL, (VOID **)&Sep);
+  if (EFI_ERROR (Status) || Sep == NULL) {
+    T2BufAppendAscii (Report, "  [--probe-ep7] Skipped: EFI_SEP_PROTOCOL unavailable (status=0x");
+    T2BufAppendHex (Report, (UINT64)Status, 16);
+    T2BufAppendAscii (Report, ")\n");
+    T2BufAppendAscii (Summary, "Action --probe-ep7: EFI_SEP_PROTOCOL unavailable\n");
+    return;
+  }
+
+  SepPciIo = (EFI_PCI_IO_PROTOCOL *)Sep->PciIo;
+  if (SepPciIo == NULL
+      || SepPciIo->AllocateBuffer == NULL
+      || SepPciIo->FreeBuffer == NULL
+      || Sep->SetOolSendBuffer == NULL
+      || Sep->SetOolReceiveBuffer == NULL
+      || Sep->SendMessage == NULL
+      || Sep->ReceiveMessage == NULL)
+  {
+    T2BufAppendAscii (Report, "  [--probe-ep7] Skipped: SEP PciIo or method pointer is NULL\n");
+    T2BufAppendAscii (Summary, "Action --probe-ep7: skipped (NULL fn/PciIo)\n");
+    return;
+  }
+
+  SendBuf = NULL;
+  RecvBuf = NULL;
+  Status  = SepPciIo->AllocateBuffer (
+                        SepPciIo,
+                        AllocateAnyPages,
+                        EfiBootServicesData,
+                        APPLE_T2_SEP_SKS_OOL_PAGES,
+                        &SendBuf,
+                        0
+                        );
+  if (EFI_ERROR (Status) || SendBuf == NULL) {
+    T2BufAppendAscii (Report, "  [--probe-ep7] AllocateBuffer(Send, 4 pages) failed: status=0x");
+    T2BufAppendHex (Report, (UINT64)Status, 16);
+    T2BufAppendChar (Report, '\n');
+    T2BufAppendAscii (Summary, "Action --probe-ep7: alloc-send err=0x");
+    T2BufAppendHex (Summary, (UINT64)Status, 16);
+    T2BufAppendChar (Summary, '\n');
+    return;
+  }
+
+  Status = SepPciIo->AllocateBuffer (
+                       SepPciIo,
+                       AllocateAnyPages,
+                       EfiBootServicesData,
+                       APPLE_T2_SEP_SKS_OOL_PAGES,
+                       &RecvBuf,
+                       0
+                       );
+  if (EFI_ERROR (Status) || RecvBuf == NULL) {
+    T2BufAppendAscii (Report, "  [--probe-ep7] AllocateBuffer(Recv, 4 pages) failed: status=0x");
+    T2BufAppendHex (Report, (UINT64)Status, 16);
+    T2BufAppendChar (Report, '\n');
+    T2BufAppendAscii (Summary, "Action --probe-ep7: alloc-recv err=0x");
+    T2BufAppendHex (Summary, (UINT64)Status, 16);
+    T2BufAppendChar (Summary, '\n');
+    (VOID)SepPciIo->FreeBuffer (SepPciIo, APPLE_T2_SEP_SKS_OOL_PAGES, SendBuf);
+    return;
+  }
+
+  ZeroMem (SendBuf, APPLE_T2_SEP_SKS_OOL_SIZE);
+  ZeroMem (RecvBuf, APPLE_T2_SEP_SKS_OOL_SIZE);
+  CopyMem (SendBuf, kSksGetCapWire, sizeof (kSksGetCapWire));
+
+  Status = Sep->SetOolSendBuffer (Sep, SendBuf, APPLE_T2_SEP_SKS_OOL_SIZE, APPLE_T2_SEP_EP_SKS);
+  T2BufAppendAscii (Report, "  [--probe-ep7] SetOolSendBuffer(EP7, 0x4000): status=0x");
+  T2BufAppendHex (Report, (UINT64)Status, 16);
+  T2BufAppendChar (Report, '\n');
+  if (EFI_ERROR (Status)) {
+    T2BufAppendAscii (Summary, "Action --probe-ep7: set-ool-send err=0x");
+    T2BufAppendHex (Summary, (UINT64)Status, 16);
+    T2BufAppendChar (Summary, '\n');
+    goto Cleanup;
+  }
+
+  Status = Sep->SetOolReceiveBuffer (Sep, RecvBuf, APPLE_T2_SEP_SKS_OOL_SIZE, APPLE_T2_SEP_EP_SKS);
+  T2BufAppendAscii (Report, "  [--probe-ep7] SetOolReceiveBuffer(EP7, 0x4000): status=0x");
+  T2BufAppendHex (Report, (UINT64)Status, 16);
+  T2BufAppendChar (Report, '\n');
+  if (EFI_ERROR (Status)) {
+    T2BufAppendAscii (Summary, "Action --probe-ep7: set-ool-recv err=0x");
+    T2BufAppendHex (Summary, (UINT64)Status, 16);
+    T2BufAppendChar (Summary, '\n');
+    goto Cleanup;
+  }
+
+  TxMsg  = APPLE_T2_SEP_SKS_GET_CAP_MSG;
+  Status = Sep->SendMessage (Sep, &TxMsg, T2_SEP_DIAG_EP7_TIMEOUT_MS);
+  T2BufAppendAscii (Report, "  [--probe-ep7] SendMessage(EP7 GET_CAP=0x");
+  T2BufAppendHex (Report, TxMsg, 16);
+  T2BufAppendAscii (Report, ", ");
+  T2BufAppendDec (Report, T2_SEP_DIAG_EP7_TIMEOUT_MS);
+  T2BufAppendAscii (Report, "ms): status=0x");
+  T2BufAppendHex (Report, (UINT64)Status, 16);
+  T2BufAppendChar (Report, '\n');
+  if (EFI_ERROR (Status)) {
+    T2BufAppendAscii (Summary, "Action --probe-ep7: send err=0x");
+    T2BufAppendHex (Summary, (UINT64)Status, 16);
+    T2BufAppendChar (Summary, '\n');
+    goto Cleanup;
+  }
+
+  LastRecvStatus = EFI_TIMEOUT;
+  LastRxMsg      = 0;
+  MatchedReply   = FALSE;
+  MatchedLen     = 0;
+  for (ReplyIdx = 0; ReplyIdx < T2_SEP_DIAG_MAX_PING_REPLIES; ++ReplyIdx) {
+    UINT8    ReplyEp;
+    UINT8    ReplyByte1;
+    UINT8    ReplyCmd;
+    UINT8    ReplyMsgNo;
+    UINT16   ReplyLen;
+    BOOLEAN  IsReply;
+
+    RxMsg          = 0;
+    Status         = Sep->ReceiveMessage (Sep, &RxMsg, APPLE_T2_SEP_EP_SKS, T2_SEP_DIAG_EP7_TIMEOUT_MS);
+    LastRecvStatus = Status;
+    LastRxMsg      = RxMsg;
+
+    T2BufAppendAscii (Report, "  [--probe-ep7] ReceiveMessage[");
+    T2BufAppendDec (Report, ReplyIdx);
+    T2BufAppendAscii (Report, "](EP7, ");
+    T2BufAppendDec (Report, T2_SEP_DIAG_EP7_TIMEOUT_MS);
+    T2BufAppendAscii (Report, "ms): status=0x");
+    T2BufAppendHex (Report, (UINT64)Status, 16);
+    T2BufAppendAscii (Report, " reply=0x");
+    T2BufAppendHex (Report, RxMsg, 16);
+
+    if (EFI_ERROR (Status)) {
+      T2BufAppendChar (Report, '\n');
+      break;
+    }
+
+    ReplyEp    = (UINT8)(RxMsg & 0xFFU);
+    ReplyByte1 = (UINT8)((RxMsg >> 8) & 0xFFU);
+    ReplyCmd   = (UINT8)(ReplyByte1 & 0x7FU);
+    IsReply    = (BOOLEAN)((ReplyByte1 & 0x80U) != 0U);
+    ReplyMsgNo = (UINT8)((RxMsg >> 16) & 0xFFU);
+    ReplyLen   = (UINT16)((RxMsg >> 48) & 0xFFFFU);
+
+    T2BufAppendAscii (Report, " (ep=0x");
+    T2BufAppendHex (Report, ReplyEp, 2);
+    T2BufAppendAscii (Report, " cmd=0x");
+    T2BufAppendHex (Report, ReplyCmd, 2);
+    T2BufAppendAscii (Report, " is_reply=");
+    T2BufAppendDec (Report, IsReply ? 1U : 0U);
+    T2BufAppendAscii (Report, " msgno=0x");
+    T2BufAppendHex (Report, ReplyMsgNo, 2);
+    T2BufAppendAscii (Report, " len=0x");
+    T2BufAppendHex (Report, ReplyLen, 4);
+    T2BufAppendAscii (Report, ")\n");
+
+    if (ReplyEp == APPLE_T2_SEP_EP_SKS && IsReply) {
+      MatchedReply = TRUE;
+      MatchedLen   = ReplyLen;
+      break;
+    }
+  }
+
+  if (MatchedReply) {
+    CONST UINT8  *RecvBytes;
+    UINTN        DumpLen;
+    UINT32       HdrLen;
+
+    RecvBytes = (CONST UINT8 *)RecvBuf;
+    DumpLen   = (MatchedLen == 0U || MatchedLen > 96U) ? 96U : (UINTN)MatchedLen;
+    T2BufAppendAscii (Report, "  [--probe-ep7] RecvBuf[0..");
+    T2BufAppendDec (Report, DumpLen);
+    T2BufAppendAscii (Report, "): ");
+    T2BufAppendHexBytes (Report, RecvBytes, DumpLen);
+    T2BufAppendChar (Report, '\n');
+
+    HdrLen = T2ReadU32Le (RecvBytes);
+    if ((HdrLen == 0x48U || HdrLen == 0x50U)
+        && ((UINTN)HdrLen + 16U) <= (UINTN)MatchedLen
+        && ((UINTN)HdrLen + 16U) <= APPLE_T2_SEP_SKS_OOL_SIZE)
+    {
+      UINTN   BodyOff;
+      UINT32  SksStatus;
+      UINT64  SksCaps;
+
+      BodyOff   = 4U + (UINTN)HdrLen;
+      SksStatus = T2ReadU32Le (RecvBytes + BodyOff);
+      SksCaps   = T2ReadU64Le (RecvBytes + BodyOff + 4U);
+      T2BufAppendAscii (Report, "  [--probe-ep7] SKS reply: hdr_len=0x");
+      T2BufAppendHex (Report, HdrLen, 2);
+      T2BufAppendAscii (Report, " sks_status=0x");
+      T2BufAppendHex (Report, SksStatus, 8);
+      T2BufAppendAscii (Report, " caps=0x");
+      T2BufAppendHex (Report, SksCaps, 16);
+      T2BufAppendChar (Report, '\n');
+    }
+  }
+
+  T2BufAppendAscii (Summary, "Action --probe-ep7: recv=0x");
+  T2BufAppendHex (Summary, (UINT64)LastRecvStatus, 16);
+  T2BufAppendAscii (Summary, " reply=0x");
+  T2BufAppendHex (Summary, LastRxMsg, 16);
+  T2BufAppendChar (Summary, '\n');
+
+Cleanup:
+  T2SecureZeroMem (SendBuf, APPLE_T2_SEP_SKS_OOL_SIZE);
+  T2SecureZeroMem (RecvBuf, APPLE_T2_SEP_SKS_OOL_SIZE);
+  (VOID)SepPciIo->FreeBuffer (SepPciIo, APPLE_T2_SEP_SKS_OOL_PAGES, SendBuf);
+  (VOID)SepPciIo->FreeBuffer (SepPciIo, APPLE_T2_SEP_SKS_OOL_PAGES, RecvBuf);
+}
+
+STATIC
 VOID
 T2RunExperimentalSepActions (
   IN     EFI_PCI_IO_PROTOCOL       *PciIo,
@@ -1457,6 +1731,10 @@ T2RunExperimentalSepActions (
 
   if ((ActionMask & T2_SEP_ACTION_PING) != 0) {
     T2RunSepPingAction (Report, Summary);
+  }
+
+  if ((ActionMask & T2_SEP_ACTION_PROBE_EP7) != 0) {
+    T2RunSepProbeEp7Action (Report, Summary);
   }
 
   if (T2ReadPciInfo (PciIo, &CurInfo)) {
@@ -2838,7 +3116,7 @@ T2SepDiagEntryPoint (
   T2BufInit (&Report, ReportMem, T2_SEP_DIAG_REPORT_CAPACITY);
   T2BufInit (&Summary, SummaryMem, T2_SEP_DIAG_SUMMARY_CAPACITY);
 
-  T2BufAppendAscii (&Report, "T2SepDiag v0.1.3 - Apple T2 (Gibraltar) UEFI Diagnostic Report\n");
+  T2BufAppendAscii (&Report, "T2SepDiag v0.1.4 - Apple T2 (Gibraltar) UEFI Diagnostic Report\n");
   T2BufAppendAscii (&Report, "Mode: ");
   if (Config.ActionMask == 0) {
     T2BufAppendAscii (&Report, "READ-ONLY\n");
@@ -2856,10 +3134,13 @@ T2SepDiagEntryPoint (
     if ((Config.ActionMask & T2_SEP_ACTION_PING) != 0) {
       T2BufAppendAscii (&Report, " --ping-sep");
     }
+    if ((Config.ActionMask & T2_SEP_ACTION_PROBE_EP7) != 0) {
+      T2BufAppendAscii (&Report, " --probe-ep7");
+    }
     T2BufAppendChar (&Report, '\n');
   }
 
-  T2BufAppendAscii (&Summary, "T2SepDiag v0.1.3 (Gibraltar T2)\n");
+  T2BufAppendAscii (&Summary, "T2SepDiag v0.1.4 (Gibraltar T2)\n");
   T2BufAppendAscii (&Summary, (Config.ActionMask == 0) ? "Mode: READ-ONLY\n" : "Mode: EXPERIMENTAL SEP PROBE/RECOVERY\n");
 
   SepmPciIo = NULL;

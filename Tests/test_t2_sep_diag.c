@@ -107,15 +107,33 @@ typedef struct {
   BOOLEAN  DebugLogStallPos;
   BOOLEAN  HasSepProto;
   VOID     *SepProtoPciIoOverride;
+  EFI_STATUS SepOolSendStatus;
+  EFI_STATUS SepOolRecvStatus;
   EFI_STATUS SepSendStatus;
   EFI_STATUS SepRecvStatus;
   UINT64   SepReplyMsg;
   UINT64   SepReplyQueue[4];
   int      SepReplyQueueLen;
   UINT64   SepLastSentMsg;
+  UINT32   SepLastTimeoutMs;
   UINT8    SepLastRecvEp;
+  int      SepOolSendCalls;
+  int      SepOolRecvCalls;
+  UINT8    SepLastOolSendEp;
+  UINT8    SepLastOolRecvEp;
+  UINTN    SepLastOolSendSize;
+  UINTN    SepLastOolRecvSize;
+  UINT8    SepCapturedSendPayload[96];
+  UINT8    SepMockRecvPayload[128];
+  UINTN    SepMockRecvPayloadLen;
+  VOID     *SepBoundSendBuf;
+  VOID     *SepBoundRecvBuf;
   int      SepSendCalls;
   int      SepRecvCalls;
+  int      PciBufFailOnCall;
+  int      PciBufAllocCalls;
+  int      PciBufFreeCalls;
+  BOOLEAN  PciBufZeroedOnFree;
   BOOLEAN  HasSecureBoot;
   UINTN    SbRevision;
   UINT8    SbPolicy;
@@ -222,6 +240,58 @@ PciDevFromProto (EFI_PCI_IO_PROTOCOL *This)
     }
   }
   return NULL;
+}
+
+static EFI_STATUS EFIAPI
+MockPciAllocateBuffer (
+  EFI_PCI_IO_PROTOCOL  *This,
+  EFI_ALLOCATE_TYPE    Type,
+  EFI_MEMORY_TYPE      MemoryType,
+  UINTN                Pages,
+  VOID                 **HostAddress,
+  UINT64               Attributes
+  )
+{
+  (VOID)This;
+  assert (Type == AllocateAnyPages && MemoryType == EfiBootServicesData && Pages > 0 && HostAddress != NULL && Attributes == 0);
+  int CallNum = ++gEnv.PciBufAllocCalls;
+  if (gEnv.PciBufFailOnCall > 0 && CallNum == gEnv.PciBufFailOnCall) {
+    *HostAddress = NULL;
+    return EFI_OUT_OF_RESOURCES;
+  }
+  VOID *Mem = malloc (Pages * 4096U);
+  if (Mem == NULL) {
+    *HostAddress = NULL;
+    return EFI_OUT_OF_RESOURCES;
+  }
+  memset (Mem, 0xA5, Pages * 4096U);
+  *HostAddress = Mem;
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI
+MockPciFreeBuffer (
+  EFI_PCI_IO_PROTOCOL  *This,
+  UINTN                Pages,
+  VOID                 *HostAddress
+  )
+{
+  (VOID)This;
+  assert (Pages > 0 && HostAddress != NULL);
+  const UINT8 *B = (const UINT8 *)HostAddress;
+  BOOLEAN AllZero = TRUE;
+  for (UINTN i = 0; i < Pages * 4096U; ++i) {
+    if (B[i] != 0U) {
+      AllZero = FALSE;
+      break;
+    }
+  }
+  if (!AllZero) {
+    gEnv.PciBufZeroedOnFree = FALSE;
+  }
+  free (HostAddress);
+  gEnv.PciBufFreeCalls++;
+  return EFI_SUCCESS;
 }
 
 static EFI_STATUS EFIAPI
@@ -514,12 +584,40 @@ MockDebugLogExtract (UINT32 *Position, UINTN *BufferSize, CHAR8 *Buffer, UINT32 
 }
 
 static EFI_STATUS EFIAPI
+MockSepSetOolSend (APPLE_T2_SEP_PROTOCOL *This, VOID *Buffer, UINTN Size, UINT8 Endpoint)
+{
+  (VOID)This;
+  assert (Buffer != NULL && Size == APPLE_T2_SEP_SKS_OOL_SIZE);
+  gEnv.SepOolSendCalls++;
+  gEnv.SepLastOolSendEp   = Endpoint;
+  gEnv.SepLastOolSendSize = Size;
+  gEnv.SepBoundSendBuf    = Buffer;
+  return gEnv.SepOolSendStatus;
+}
+
+static EFI_STATUS EFIAPI
+MockSepSetOolRecv (APPLE_T2_SEP_PROTOCOL *This, VOID *Buffer, UINTN Size, UINT8 Endpoint)
+{
+  (VOID)This;
+  assert (Buffer != NULL && Size == APPLE_T2_SEP_SKS_OOL_SIZE);
+  gEnv.SepOolRecvCalls++;
+  gEnv.SepLastOolRecvEp   = Endpoint;
+  gEnv.SepLastOolRecvSize = Size;
+  gEnv.SepBoundRecvBuf    = Buffer;
+  return gEnv.SepOolRecvStatus;
+}
+
+static EFI_STATUS EFIAPI
 MockSepSendMessage (APPLE_T2_SEP_PROTOCOL *This, CONST UINT64 *Message, UINT32 TimeoutMs)
 {
   (VOID)This;
-  assert (Message != NULL && TimeoutMs == T2_SEP_DIAG_PING_TIMEOUT_MS);
+  assert (Message != NULL && (TimeoutMs == T2_SEP_DIAG_PING_TIMEOUT_MS || TimeoutMs == T2_SEP_DIAG_EP7_TIMEOUT_MS));
   gEnv.SepSendCalls++;
-  gEnv.SepLastSentMsg = *Message;
+  gEnv.SepLastSentMsg   = *Message;
+  gEnv.SepLastTimeoutMs = TimeoutMs;
+  if (gEnv.SepBoundSendBuf != NULL) {
+    memcpy (gEnv.SepCapturedSendPayload, gEnv.SepBoundSendBuf, sizeof (gEnv.SepCapturedSendPayload));
+  }
   return gEnv.SepSendStatus;
 }
 
@@ -527,13 +625,17 @@ static EFI_STATUS EFIAPI
 MockSepRecvMessage (APPLE_T2_SEP_PROTOCOL *This, UINT64 *Message, UINT8 Endpoint, UINT32 TimeoutMs)
 {
   (VOID)This;
-  assert (Message != NULL && TimeoutMs == T2_SEP_DIAG_PING_TIMEOUT_MS);
+  assert (Message != NULL && (TimeoutMs == T2_SEP_DIAG_PING_TIMEOUT_MS || TimeoutMs == T2_SEP_DIAG_EP7_TIMEOUT_MS));
   int CallIdx = gEnv.SepRecvCalls++;
-  gEnv.SepLastRecvEp = Endpoint;
+  gEnv.SepLastRecvEp    = Endpoint;
+  gEnv.SepLastTimeoutMs = TimeoutMs;
   if (CallIdx < gEnv.SepReplyQueueLen) {
     *Message = gEnv.SepReplyQueue[CallIdx];
   } else {
     *Message = gEnv.SepReplyMsg;
+  }
+  if (!EFI_ERROR (gEnv.SepRecvStatus) && gEnv.SepBoundRecvBuf != NULL && gEnv.SepMockRecvPayloadLen > 0) {
+    memcpy (gEnv.SepBoundRecvBuf, gEnv.SepMockRecvPayload, gEnv.SepMockRecvPayloadLen);
   }
   return gEnv.SepRecvStatus;
 }
@@ -550,7 +652,9 @@ static APPLE_T2_GEBK_PROTOCOL         gMockGebk     = { 1, NULL, MockGebkGetKey,
 static APPLE_T2_SMC_IO_PROTOCOL       gMockSmcIo    = { 1, MockSmcRead, NULL };
 static APPLE_T2_RTC_RAM_PROTOCOL      gMockRtcRam   = { NULL, MockRtcRead, NULL };
 static APPLE_T2_DEBUG_LOG_PROTOCOL    gMockDebugLog = { 0x10000, MockDebugLogPrint, MockDebugLogExtract, NULL, NULL };
-static APPLE_T2_SEP_PROTOCOL          gMockSepProto = { 0x10000, NULL, NULL, NULL, NULL, MockSepSendMessage, MockSepRecvMessage };
+static APPLE_T2_SEP_PROTOCOL          gMockSepProto = {
+  0x20000, NULL, NULL, MockSepSetOolRecv, MockSepSetOolSend, MockSepSendMessage, MockSepRecvMessage
+};
 static APPLE_T2_SECURE_BOOT_PROTOCOL  gMockSbProto  = {
   0x10000, NULL, NULL, NULL,
   MockSbGetPolicy, MockSbGetFail, NULL, MockSbGetKFail, NULL,
@@ -1075,6 +1179,8 @@ AddMockPciDev (UINTN Bus, UINTN Dev, UINTN Func, UINT16 Vid, UINT16 Did)
   D->Proto.Mem.Write        = MockPciMemWrite;
   D->Proto.Pci.Read         = MockPciCfgRead;
   D->Proto.Pci.Write        = MockPciCfgWrite;
+  D->Proto.AllocateBuffer   = MockPciAllocateBuffer;
+  D->Proto.FreeBuffer       = MockPciFreeBuffer;
   D->Proto.GetLocation      = MockPciGetLocation;
   D->Proto.GetBarAttributes = MockPciGetBarAttributes;
   return D;
@@ -1115,9 +1221,10 @@ ResetEnv (const CHAR16 *LoadOptions)
   gEnv.RtcWlf[1]      = 0x40;
   gEnv.RtcWlf[2]      = 0x1E;
   gEnv.RtcWlf[3]      = 0x00;
-  gEnv.HasDebugLog    = TRUE;
-  gEnv.HasEsp         = TRUE;
-  gEnv.HasTime        = TRUE;
+  gEnv.HasDebugLog        = TRUE;
+  gEnv.HasEsp             = TRUE;
+  gEnv.HasTime            = TRUE;
+  gEnv.PciBufZeroedOnFree = TRUE;
   gEnv.Now.Year       = 2026;
   gEnv.Now.Month      = 12;
   gEnv.Now.Day        = 17;
@@ -1206,9 +1313,9 @@ test_parse_load_options (void)
   T2SepDiagParseLoadOptions (Opts3, sizeof (Opts3), &Cfg);
   assert (Cfg.NoPause && Cfg.ActionMask == 0);
 
-  const CHAR16 Opts4[] = L"--ping-sep --no-pause";
+  const CHAR16 Opts4[] = L"--ping-sep --probe-ep7 --no-pause";
   T2SepDiagParseLoadOptions (Opts4, sizeof (Opts4), &Cfg);
-  assert (Cfg.ActionMask == T2_SEP_ACTION_PING && Cfg.NoPause && !Cfg.DryRun);
+  assert (Cfg.ActionMask == (T2_SEP_ACTION_PING | T2_SEP_ACTION_PROBE_EP7) && Cfg.NoPause && !Cfg.DryRun);
 
   printf ("PASS: test_parse_load_options\n");
 }
@@ -1251,6 +1358,7 @@ test_redaction_rules (void)
   assert (T2SepDiagShouldRedactVar (L"SystemSerialNumber"));
   assert (T2SepDiagShouldRedactVar (L"SrNm"));
   assert (T2SepDiagShouldRedactVar (L"SSN"));
+  assert (T2SepDiagShouldRedactVar (L"battery-health"));
   assert (T2SepDiagShouldRedactVar (L"MLB"));
   assert (T2SepDiagShouldRedactVar (L"ROM"));
   assert (T2SepDiagShouldRedactVar (NULL));
@@ -1626,10 +1734,12 @@ test_full_preboot_dump_and_ping_sep (void)
   const UINT8 BinaryScalar[4] = { 0x45, 0x00, 0x00, 0x00 };
   AddMockNvram (&kAppleBootGuid, L"BinaryScalarTest", BinaryScalar, sizeof (BinaryScalar), FALSE);
 
-  // AppleVendor:SrNm and AppleVendor:SSN (Mac serial number) MUST be redacted without payload read
+  // AppleVendor:SrNm, SSN, and battery-health MUST be redacted without payload read
   const char FakeSerial[] = "C02TEST00001";
+  const char FakeBattHealth[] = "{\"Battery Serial\":\"C015TESTBATT99\"}";
   AddMockNvram (&kAppleBootGuid, L"SrNm", FakeSerial, sizeof (FakeSerial), TRUE);
   AddMockNvram (&kAppleBootGuid, L"SSN", FakeSerial, sizeof (FakeSerial), TRUE);
+  AddMockNvram (&kAppleBootGuid, L"battery-health", FakeBattHealth, sizeof (FakeBattHealth), TRUE);
 
   EFI_STATUS St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
   assert (St == EFI_SUCCESS);
@@ -1639,10 +1749,12 @@ test_full_preboot_dump_and_ping_sep (void)
   assert (gEnv.SbWinQueryCalls == 2);
   assert (gEnv.PoolAllocCount == gEnv.PoolFreeCount);
 
-  assert (strstr (gEnv.SavedReport, "T2SepDiag v0.1.3") != NULL);
+  assert (strstr (gEnv.SavedReport, "T2SepDiag v0.1.4") != NULL);
   assert (strstr (gEnv.SavedReport, "C02TEST00001") == NULL);
+  assert (strstr (gEnv.SavedReport, "C015TESTBATT99") == NULL);
   assert (strstr (gEnv.SavedReport, ":SrNm [attr=0x07 len=13] = [REDACTED 13 bytes]") != NULL);
   assert (strstr (gEnv.SavedReport, ":SSN [attr=0x07 len=13] = [REDACTED 13 bytes]") != NULL);
+  assert (strstr (gEnv.SavedReport, ":battery-health [attr=0x07 len=36] = [REDACTED 36 bytes]") != NULL);
   assert (strstr (gEnv.SavedReport, "FirmwareVendor: Apple") != NULL);
   assert (strstr (gEnv.SavedReport, "ConfigurationTables (2):") != NULL);
   assert (strstr (gEnv.SavedReport, "Hibernate Magic (0x80..0x83): present ('AAPL')") != NULL);
@@ -1710,6 +1822,101 @@ test_full_preboot_dump_and_ping_sep (void)
   printf ("PASS: test_full_preboot_dump_and_ping_sep\n");
 }
 
+static void
+test_probe_ep7_protocol_paths (void)
+{
+  // Case A: Full SKS EP 7 IPC_GET_CAPABILITIES happy path with spurious message drain + reply decode + scrub/free
+  ResetEnv (L"--probe-ep7 --no-pause");
+  gEnv.HasSepProto       = TRUE;
+  gEnv.SepOolSendStatus  = EFI_SUCCESS;
+  gEnv.SepOolRecvStatus  = EFI_SUCCESS;
+  gEnv.SepSendStatus     = EFI_SUCCESS;
+  gEnv.SepRecvStatus     = EFI_SUCCESS;
+  // First message: spurious non-reply on EP 7 (is_reply=0); second: valid reply len=0x5C, msgno=1, cmd=0x4D|0x80=0xCD, ep=7
+  gEnv.SepReplyQueue[0]  = 0x0000000000014D07ULL;
+  gEnv.SepReplyQueue[1]  = 0x005C00000001CD07ULL;
+  gEnv.SepReplyQueueLen  = 2;
+
+  // Build synthetic SKS v1 reply in RecvBuf: hdr_len=0x48, sks_status=0x00000000, caps=0x0000000000000002
+  memset (gEnv.SepMockRecvPayload, 0, sizeof (gEnv.SepMockRecvPayload));
+  gEnv.SepMockRecvPayload[0]    = 0x48U;
+  gEnv.SepMockRecvPayload[0x14] = 0x01U;
+  gEnv.SepMockRecvPayload[0x50] = 0x02U; // caps = 2
+  gEnv.SepMockRecvPayloadLen    = 0x5CU;
+
+  MOCK_PCI_DEV *Sepm = AddMockPciDev (0x02, 0x00, 0x02, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_SEPM);
+  gEnv.SepProtoPciIoOverride = &Sepm->Proto;
+
+  EFI_STATUS St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_SUCCESS);
+  assert (gEnv.PciBufAllocCalls == 2 && gEnv.PciBufFreeCalls == 2);
+  assert (gEnv.PciBufZeroedOnFree == TRUE);
+  assert (gEnv.SepOolSendCalls == 1 && gEnv.SepLastOolSendEp == APPLE_T2_SEP_EP_SKS);
+  assert (gEnv.SepOolRecvCalls == 1 && gEnv.SepLastOolRecvEp == APPLE_T2_SEP_EP_SKS);
+  assert (gEnv.SepSendCalls == 1 && gEnv.SepLastSentMsg == APPLE_T2_SEP_SKS_GET_CAP_MSG);
+  assert (gEnv.SepRecvCalls == 2 && gEnv.SepLastRecvEp == APPLE_T2_SEP_EP_SKS);
+  assert (gEnv.SepLastTimeoutMs == T2_SEP_DIAG_EP7_TIMEOUT_MS);
+  // Verify exact SHA-256 truncated digest + header version + payload query=1 in captured SendBuf
+  assert (gEnv.SepCapturedSendPayload[0] == 0x48U && gEnv.SepCapturedSendPayload[4] == 0x35U && gEnv.SepCapturedSendPayload[19] == 0xFAU);
+  assert (gEnv.SepCapturedSendPayload[0x14] == 0x01U && gEnv.SepCapturedSendPayload[0x50] == 0x01U);
+  assert (strstr (gEnv.SavedReport, "Mode: EXPERIMENTAL --probe-ep7") != NULL);
+  assert (strstr (gEnv.SavedReport, "SetOolSendBuffer(EP7, 0x4000): status=0x0000000000000000") != NULL);
+  assert (strstr (gEnv.SavedReport, "SetOolReceiveBuffer(EP7, 0x4000): status=0x0000000000000000") != NULL);
+  assert (strstr (gEnv.SavedReport, "ReceiveMessage[1](EP7, 5000ms): status=0x0000000000000000 reply=0x005C00000001CD07 (ep=0x07 cmd=0x4D is_reply=1 msgno=0x01 len=0x005C)") != NULL);
+  assert (strstr (gEnv.SavedReport, "SKS reply: hdr_len=0x48 sks_status=0x00000000 caps=0x0000000000000002") != NULL);
+  assert (strstr (gEnv.ConsoleBuf, "Action --probe-ep7: recv=0x0000000000000000 reply=0x005C00000001CD07") != NULL);
+  assert (gEnv.PoolAllocCount == gEnv.PoolFreeCount);
+
+  // Case B: SetOolSendBuffer(EP7) fails -> skips SetOolReceiveBuffer and SendMessage, frees both DMA buffers cleanly
+  ResetEnv (L"--probe-ep7 --no-pause");
+  gEnv.HasSepProto      = TRUE;
+  gEnv.SepOolSendStatus = EFI_TIMEOUT;
+  Sepm = AddMockPciDev (0x02, 0x00, 0x02, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_SEPM);
+  gEnv.SepProtoPciIoOverride = &Sepm->Proto;
+
+  St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_SUCCESS);
+  assert (gEnv.PciBufAllocCalls == 2 && gEnv.PciBufFreeCalls == 2);
+  assert (gEnv.PciBufZeroedOnFree == TRUE);
+  assert (gEnv.SepOolSendCalls == 1 && gEnv.SepOolRecvCalls == 0 && gEnv.SepSendCalls == 0);
+  assert (strstr (gEnv.ConsoleBuf, "Action --probe-ep7: set-ool-send err=0x8000000000000012") != NULL);
+  assert (gEnv.PoolAllocCount == gEnv.PoolFreeCount);
+
+  // Case C: SetOolSend & SetOolRecv succeed, EP 7 ReceiveMessage times out (exact cold-T2 signature)
+  ResetEnv (L"--probe-ep7 --no-pause");
+  gEnv.HasSepProto      = TRUE;
+  gEnv.SepOolSendStatus = EFI_SUCCESS;
+  gEnv.SepOolRecvStatus = EFI_SUCCESS;
+  gEnv.SepSendStatus    = EFI_SUCCESS;
+  gEnv.SepRecvStatus    = EFI_TIMEOUT;
+  Sepm = AddMockPciDev (0x02, 0x00, 0x02, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_SEPM);
+  gEnv.SepProtoPciIoOverride = &Sepm->Proto;
+
+  St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_SUCCESS);
+  assert (gEnv.PciBufAllocCalls == 2 && gEnv.PciBufFreeCalls == 2);
+  assert (gEnv.PciBufZeroedOnFree == TRUE);
+  assert (gEnv.SepOolSendCalls == 1 && gEnv.SepOolRecvCalls == 1 && gEnv.SepSendCalls == 1 && gEnv.SepRecvCalls == 1);
+  assert (strstr (gEnv.ConsoleBuf, "Action --probe-ep7: recv=0x8000000000000012 reply=0x0000000000000000") != NULL);
+  assert (gEnv.PoolAllocCount == gEnv.PoolFreeCount);
+
+  // Case D: AllocateBuffer fails on 2nd call (Recv) -> frees 1st buffer without leaking
+  ResetEnv (L"--probe-ep7 --no-pause");
+  gEnv.HasSepProto      = TRUE;
+  gEnv.PciBufFailOnCall = 2;
+  Sepm = AddMockPciDev (0x02, 0x00, 0x02, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_SEPM);
+  gEnv.SepProtoPciIoOverride = &Sepm->Proto;
+
+  St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_SUCCESS);
+  assert (gEnv.PciBufAllocCalls == 2 && gEnv.PciBufFreeCalls == 1);
+  assert (gEnv.SepOolSendCalls == 0);
+  assert (strstr (gEnv.ConsoleBuf, "Action --probe-ep7: alloc-recv err=0x8000000000000009") != NULL);
+  assert (gEnv.PoolAllocCount == gEnv.PoolFreeCount);
+
+  printf ("PASS: test_probe_ep7_protocol_paths\n");
+}
+
 int
 main (void)
 {
@@ -1726,6 +1933,7 @@ main (void)
   test_esp_fallback_when_device_handle_unsupported ();
   test_sepm_bar4_packed_index_and_mem_read_error ();
   test_full_preboot_dump_and_ping_sep ();
+  test_probe_ep7_protocol_paths ();
   printf ("All T2SepDiag host unit tests passed.\n");
   return 0;
 }

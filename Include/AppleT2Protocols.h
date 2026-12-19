@@ -50,11 +50,16 @@
 #define APPLE_RTC_WLF_OFFSET              0xB0U
 #define APPLE_RTC_WLF_SIZE                4U
 
-// Apple T2 SEP AKF endpoint numbers and EP0 Control NOP message
-// (verified in macOS 26.7.3 apfs.efi and AppleSEPManager.kext AppleSEPControl::cmsgNOP).
-#define APPLE_T2_SEP_EP_CONTROL           0U
-#define APPLE_T2_SEP_EP_SKS               7U
-#define APPLE_T2_SEP_NOP_MSG              0x0000000000000100ULL
+// Apple T2 SEP AKF endpoint numbers and control/SKS wire constants
+// (verified in macOS 26.7.3 apfs.efi, AppleSEPManager.kext, and AppleKeyStore.kext).
+#define APPLE_T2_SEP_EP_CONTROL               0U
+#define APPLE_T2_SEP_EP_SKS                   7U
+#define APPLE_T2_SEP_NOP_MSG                  0x0000000000000100ULL
+#define APPLE_T2_SEP_SKS_CMD_GET_CAPABILITIES 0x4DU
+#define APPLE_T2_SEP_SKS_OOL_PAGES            4U
+#define APPLE_T2_SEP_SKS_OOL_SIZE             0x4000U
+#define APPLE_T2_SEP_SKS_GET_CAP_WIRE_LEN     0x5CU
+#define APPLE_T2_SEP_SKS_GET_CAP_MSG          0x005C000000014D07ULL
 
 #define APPLE_DEBUG_LOG_MIN_REVISION    0x10000U
 
