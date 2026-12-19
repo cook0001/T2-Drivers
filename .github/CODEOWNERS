@@ -1,0 +1,11 @@
+# Require maintainer review for agent policy files, UEFI drivers, headers, build/CI, and tests.
+/AGENTS.md @cook0001
+/CLAUDE.md @cook0001
+/.github/ @cook0001
+/Makefile @cook0001
+/T2DriversPkg.dsc @cook0001
+/T2DriversPkg.dec @cook0001
+/Drivers/ @cook0001
+/Include/ @cook0001
+/scripts/ @cook0001
+/Tests/ @cook0001
