@@ -19,6 +19,7 @@ Standalone UEFI drivers for Apple T2 (`Gibraltar`) Intel Macs running OpenCore. 
 When OpenCore's picker triggers **Shut Down**, `OpenCanopy` calls `gRT->ResetSystem(EfiResetShutdown, EFI_SUCCESS, 0, NULL)` directly. On T2 Macs hitting post-unclean-shutdown `AppleKeyStore: sks request timeout` (`SEP EP 7`), bare UEFI `EfiResetShutdown` from OpenCore's picker does not clear the wedged state, while shutting down from macOS Sequoia's FileVault pre-boot screen (`boot.efi` `EfiLoginUI`) does.
 
 Safety invariants:
+
 - **T2-only runtime gate:** Checks `gAppleSystemInfoProtocolGuid->IsGibraltar(This)` at entry and returns `EFI_UNSUPPORTED` on any non-T2 Mac without hooking `gRT->ResetSystem`.
 - **Boot-services-only hook:** Runs only for `ResetType == EfiResetShutdown` before `ExitBootServices`, with `TPL <= TPL_CALLBACK` and a re-entrancy guard. `EfiResetCold`, `EfiResetWarm`, and `EfiResetPlatformSpecific` pass through untouched.
 - **Clean runtime teardown:** Restores `gRT->ResetSystem` and updates `gRT->Hdr.CRC32` on `EVT_SIGNAL_EXIT_BOOT_SERVICES` when loaded after `OpenRuntime.efi`, and converts `mOrigResetSystem` on `EVT_SIGNAL_VIRTUAL_ADDRESS_CHANGE` so it remains passive even if loaded before `OpenRuntime.efi`.
@@ -59,6 +60,7 @@ Optional `Arguments` flags for hardware A/B isolation:
 OpenCore `Misc -> Tools` UEFI application for investigating Apple T2 `AppleKeyStore: sks request timeout` / `SEP Panic: :SEPD/MDMA` boot wedges. Default mode (no action flags) performs zero hardware writes and saves a redacted text report to `\EFI\T2SepDiag-YYYYMMDD-HHMMSS.txt` (falling back to `\EFI\T2SepDiag.txt` if UEFI RTC time is unavailable) on the launch ESP.
 
 What it captures in read-only mode:
+
 - **UEFI System & Configuration Tables:** `FirmwareVendor`, `FirmwareRevision`, UEFI spec revision, and all `ConfigurationTable` GUIDs.
 - **RTC CMOS & SMC:** `EB.WL.WLF` (`0xB0..0xB3`), RTC hibernate signature presence at `0x80..0x83` (`'AAPL'` vs `absent`; key bytes `0x84..0xAF` are never read), `HBKP` presence (`nonzero` vs `all-zero`, key bytes never printed), and verified `AppleSMC` keys (`MSSD`, `MSSP`, `MSDW`, `EFBS`, `LSSB`, `OSWD`).
 - **Apple Pre-Boot Protocols:** `EFI_SEP_PROTOCOL` (`307F4965-33E3-4ABA-9A1A-0010D0ABA328`) revision, `PciIo` handle match against `106b:1802`, and method pointers; `APPLE_SECURE_BOOT_PROTOCOL` (`24B73556-2197-4702-82A8-3E1337DAFBF2`) read-only policy and failure-reason queries; plus presence/handle counts for `Img4Verification`, `RestartData`, `ApfsVolumeUnlock`, `AppleBootPolicy`, `AppleOsInfo`, `AppleSystemInfo`, `AppleDebugLog`, `EfiSecurityArch`, and `EfiSecurity2Arch`.
@@ -126,31 +128,28 @@ make analyze
 make test-scripts
 ```
 
-GitHub Actions workflows:
-- `build.yml`: Runs `make test`, `make test-scripts`, builds X64 `RELEASE` and `DEBUG` `.efi` binaries against `tianocore/edk2` (`CLANGPDB`, `-Wall -Wextra -Werror`, 4 KB `DXE_RUNTIME_DRIVER` section alignment), verifies PE headers via `scripts/verify_efi.py`, and generates `SHA256SUMS.txt`.
-- `release.yml`: Validates `v*` release tags against `Makefile` `VERSION`, runs all tests/analyzer/builds, generates SLSA build provenance attestations, and publishes release archives.
-- `analyze.yml` & `codeql.yml`: Clang Static Analyzer and CodeQL C/C++ analysis.
-- `bridgepatcher-check.yml`: Weekly and per-PR static compatibility check against `bridgepatcher/BridgePatcher`'s `config.plist` template and EFI builder.
-- `upstream-check.yml`: Weekly build check against the latest stable `tianocore/edk2` release.
-- `workflow-lint.yml`: `actionlint`, `zizmor`, and issue-template YAML validation.
-- `needs-logs-reply.yml`: Posts PatchCraft Diagnostics private encrypted upload instructions when an issue or PR is labeled `needs-logs`.
+Prebuilt X64 `RELEASE` and `DEBUG` `.efi` binaries with `SHA256SUMS.txt` are built against `tianocore/edk2` and published on [GitHub Releases](https://github.com/cook0001/T2-Drivers/releases).
 
 ## Support
 
-Optional support is welcome via [GitHub Sponsors](https://github.com/sponsors/cook0001) or [Ko-fi](https://ko-fi.com/patchcraft).
+Support T2 R&D via [GitHub Sponsors](https://github.com/sponsors/cook0001) or [Ko-fi](https://ko-fi.com/patchcraft).
 
 ## Legal & Disclaimers
 
 ### Experimental Status & No Drop-In Replacement
+
 All code, prebuilt `.efi` binaries, and release artifacts in this repository are experimental and intended for targeted hardware testing and development only. Do **not** drop these drivers into an existing OpenCore, BridgePatcher, or macOS configuration to replace shipped components unless explicitly directed to test a specific build for an active issue or pull request.
 
 ### Assumption of Risk
+
 UEFI runtime drivers execute with full firmware privilege prior to OS boot and persist across `ExitBootServices`. Misconfiguration, firmware version differences, bridgeOS/T2 state mismatches, or bugs in experimental code can render a machine unbootable, damage an existing OS installation, require a secondary Mac for Apple Configurator DFU Revive/Restore, or cause permanent data loss. By downloading, building, or running anything from this repository, you assume sole responsibility and all associated risks.
 
 ### Warranty & Liability Disclaimer
+
 This project is licensed under the [BSD 3-Clause License](LICENSE).
 
 THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; DAMAGED OR UNBOOTABLE SYSTEMS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ### Trademarks & Non-Affiliation
+
 This is an independent community project and is not affiliated with, endorsed by, sponsored by, or supported by Apple Inc., Acidanthera, or Dortania. Apple, Mac, macOS, FileVault, and Apple T2 are trademarks or registered trademarks of Apple Inc., registered in the U.S. and other countries. All other trademarks belong to their respective owners.
