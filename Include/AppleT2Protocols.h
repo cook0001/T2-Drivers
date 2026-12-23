@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Daniel Cook (cook0001) and T2-Drivers contributors. All Rights Reserved.
+
 #ifndef APPLE_T2_PROTOCOLS_H
 #define APPLE_T2_PROTOCOLS_H
 

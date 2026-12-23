@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Daniel Cook (cook0001) and T2-Drivers contributors. All Rights Reserved.
+
 """Tests for .github/scripts/check_agent_policy.py."""
 
 from __future__ import annotations

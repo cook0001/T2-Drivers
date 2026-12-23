@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Daniel Cook (cook0001) and T2-Drivers contributors. All Rights Reserved.
+
 """Unit tests for scripts/verify_efi.py and .github/scripts/check_bridgepatcher.py."""
 
 from __future__ import annotations

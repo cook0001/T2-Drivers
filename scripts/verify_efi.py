@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Daniel Cook (cook0001) and T2-Drivers contributors. All Rights Reserved.
+
 """Verify built PE32+ x86-64 UEFI driver binaries and generate SHA256SUMS."""
 
 from __future__ import annotations

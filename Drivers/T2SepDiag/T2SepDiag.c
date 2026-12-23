@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Daniel Cook (cook0001) and T2-Drivers contributors. All Rights Reserved.
+
 #include "T2SepDiag.h"
 
 STATIC EFI_GUID  mAppleSystemInfoProtocolGuid  = APPLE_T2_SYSTEM_INFO_PROTOCOL_GUID;
