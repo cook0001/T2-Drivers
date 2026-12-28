@@ -234,6 +234,11 @@ typedef EFI_STATUS (EFIAPI *EFI_WAIT_FOR_EVENT)(
   OUT UINTN      *Index
   );
 typedef EFI_STATUS (EFIAPI *EFI_STALL)(IN UINTN Microseconds);
+typedef EFI_STATUS (EFIAPI *EFI_IMAGE_START)(
+  IN  EFI_HANDLE  ImageHandle,
+  OUT UINTN       *ExitDataSize,
+  OUT CHAR16      **ExitData OPTIONAL
+  );
 typedef EFI_STATUS (EFIAPI *EFI_CALCULATE_CRC32)(
   IN  VOID    *Data,
   IN  UINTN   DataSize,
@@ -241,6 +246,7 @@ typedef EFI_STATUS (EFIAPI *EFI_CALCULATE_CRC32)(
   );
 
 typedef struct {
+  EFI_TABLE_HEADER                  Hdr;
   EFI_RAISE_TPL                     RaiseTPL;
   EFI_RESTORE_TPL                   RestoreTPL;
   EFI_ALLOCATE_POOL                 AllocatePool;
@@ -255,6 +261,7 @@ typedef struct {
   EFI_CLOSE_EVENT                   CloseEvent;
   EFI_WAIT_FOR_EVENT                WaitForEvent;
   EFI_STALL                         Stall;
+  EFI_IMAGE_START                   StartImage;
   EFI_CALCULATE_CRC32               CalculateCrc32;
 } EFI_BOOT_SERVICES;
 
@@ -303,11 +310,24 @@ typedef struct {
   EFI_CONFIGURATION_TABLE          *ConfigurationTable;
 } EFI_SYSTEM_TABLE;
 
+#define END_DEVICE_PATH_TYPE              0x7FU
+#define END_ENTIRE_DEVICE_PATH_SUBTYPE    0xFFU
+#define END_INSTANCE_DEVICE_PATH_SUBTYPE  0x01U
+#define MEDIA_DEVICE_PATH                 0x04U
+#define MEDIA_FILEPATH_DP                 0x04U
+
 typedef struct {
-  UINT32      Revision;
-  EFI_HANDLE  DeviceHandle;
-  UINT32      LoadOptionsSize;
-  VOID        *LoadOptions;
+  UINT8  Type;
+  UINT8  SubType;
+  UINT8  Length[2];
+} EFI_DEVICE_PATH_PROTOCOL;
+
+typedef struct {
+  UINT32                    Revision;
+  EFI_HANDLE                DeviceHandle;
+  EFI_DEVICE_PATH_PROTOCOL  *FilePath;
+  UINT32                    LoadOptionsSize;
+  VOID                      *LoadOptions;
 } EFI_LOADED_IMAGE_PROTOCOL;
 
 typedef struct _EFI_PCI_IO_PROTOCOL EFI_PCI_IO_PROTOCOL;
@@ -403,25 +423,36 @@ typedef EFI_STATUS (EFIAPI *EFI_FILE_OPEN)(
 
 typedef EFI_STATUS (EFIAPI *EFI_FILE_CLOSE)(IN EFI_FILE_PROTOCOL *This);
 typedef EFI_STATUS (EFIAPI *EFI_FILE_DELETE)(IN EFI_FILE_PROTOCOL *This);
+typedef EFI_STATUS (EFIAPI *EFI_FILE_READ)(
+  IN     EFI_FILE_PROTOCOL  *This,
+  IN OUT UINTN              *BufferSize,
+  OUT    VOID               *Buffer
+  );
 typedef EFI_STATUS (EFIAPI *EFI_FILE_WRITE)(
   IN     EFI_FILE_PROTOCOL  *This,
   IN OUT UINTN              *BufferSize,
   IN     VOID               *Buffer
   );
+typedef EFI_STATUS (EFIAPI *EFI_FILE_GET_INFO)(
+  IN     EFI_FILE_PROTOCOL  *This,
+  IN     EFI_GUID           *InformationType,
+  IN OUT UINTN              *BufferSize,
+  OUT    VOID               *Buffer
+  );
 typedef EFI_STATUS (EFIAPI *EFI_FILE_FLUSH)(IN EFI_FILE_PROTOCOL *This);
 
 struct _EFI_FILE_PROTOCOL {
-  UINT64           Revision;
-  EFI_FILE_OPEN    Open;
-  EFI_FILE_CLOSE   Close;
-  EFI_FILE_DELETE  Delete;
-  VOID             *Read;
-  EFI_FILE_WRITE   Write;
-  VOID             *GetPosition;
-  VOID             *SetPosition;
-  VOID             *GetInfo;
-  VOID             *SetInfo;
-  EFI_FILE_FLUSH   Flush;
+  UINT64             Revision;
+  EFI_FILE_OPEN      Open;
+  EFI_FILE_CLOSE     Close;
+  EFI_FILE_DELETE    Delete;
+  EFI_FILE_READ      Read;
+  EFI_FILE_WRITE     Write;
+  VOID               *GetPosition;
+  VOID               *SetPosition;
+  EFI_FILE_GET_INFO  GetInfo;
+  VOID               *SetInfo;
+  EFI_FILE_FLUSH     Flush;
 };
 
 typedef struct _EFI_SIMPLE_FILE_SYSTEM_PROTOCOL EFI_SIMPLE_FILE_SYSTEM_PROTOCOL;

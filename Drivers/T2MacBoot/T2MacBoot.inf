@@ -1,0 +1,35 @@
+## @file
+#  T2-only Boot Services UEFI driver hooking gBS->StartImage to run the
+#  deferred MacBoot SMC commit (EFBS=0x11) for macOS boot.efi launches
+#  without placing BridgeVersion.bin on FAT32 ESPs.
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = T2MacBoot
+  FILE_GUID                      = 9BAC8474-86D5-48F4-879C-3230AC16DB0E
+  MODULE_TYPE                    = UEFI_DRIVER
+  VERSION_STRING                 = 0.1.4
+  ENTRY_POINT                    = T2MacBootEntryPoint
+
+[Sources]
+  T2MacBoot.h
+  T2MacBoot.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  T2DriversPkg/T2DriversPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Guids]
+  gEfiEventExitBootServicesGuid
+
+[Protocols]
+  gEfiLoadedImageProtocolGuid
+  gEfiSimpleFileSystemProtocolGuid
