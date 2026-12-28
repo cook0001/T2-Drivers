@@ -36,6 +36,7 @@ static const EFI_GUID kDevCtrlGuid    = APPLE_T2_DEVICE_CONTROL_PROTOCOL_GUID;
 static const EFI_GUID kRestartDataGuid = APPLE_T2_RESTART_DATA_PROTOCOL_GUID;
 static const EFI_GUID kApfsUnlockGuid = APPLE_T2_APFS_UNLOCK_PROTOCOL_GUID;
 static const EFI_GUID kBootPolicyGuid = APPLE_T2_BOOT_POLICY_PROTOCOL_GUID;
+static const EFI_GUID kApfsVolInfoGuid = APPLE_T2_APFS_VOLUME_INFO_GUID;
 static const EFI_GUID kSecArchGuid    = T2_EFI_SECURITY_ARCH_PROTOCOL_GUID;
 static const EFI_GUID kSec2ArchGuid   = T2_EFI_SECURITY2_ARCH_PROTOCOL_GUID;
 
@@ -99,6 +100,20 @@ typedef struct {
   INT8     SmcMssd;
   UINT8    SmcMssp;
   UINT8    SmcEfbs;
+  UINT8    SmcEfms;
+  UINT8    SmcBbif;
+  UINT8    SmcCommitReplyEfms;
+  UINT8    SmcCommitBbifAfter;
+  int      SmcCommitPollDelay;
+  int      SmcCommitPollLeft;
+  int      SmcWriteCalls;
+  UINT8    SmcWrittenEfmu[16];
+  UINT8    SmcWrittenEfro[16];
+  UINT8    SmcWrittenEfmv[32];
+  UINT8    SmcWrittenEfbsLog[8];
+  int      SmcWrittenEfbsCount;
+  BOOLEAN  HasApfsSystemVol;
+  APPLE_T2_APFS_VOLUME_INFO ApfsSystemVol;
   BOOLEAN  HasRtcRam;
   UINT8    RtcWlf[4];
   UINT8    RtcHibMagic[4];
@@ -524,12 +539,67 @@ MockSmcRead (APPLE_T2_SMC_IO_PROTOCOL *This, UINT32 Key, UINT8 Size, UINT8 *Valu
     Value[0] = gEnv.SmcEfbs;
     return EFI_SUCCESS;
   }
+  if (Key == APPLE_SMC_KEY_EFMS && Size == 1) {
+    if (gEnv.SmcCommitPollLeft > 0) {
+      gEnv.SmcCommitPollLeft--;
+      Value[0] = APPLE_SMC_EFMS_NOT_READY;
+      return EFI_SUCCESS;
+    }
+    Value[0] = gEnv.SmcEfms;
+    return EFI_SUCCESS;
+  }
+  if (Key == APPLE_SMC_KEY_BBIF && Size == 1) {
+    Value[0] = gEnv.SmcBbif;
+    return EFI_SUCCESS;
+  }
   if (Key == APPLE_SMC_KEY_LSSB && Size == 2) {
     Value[0] = 0x01;
     Value[1] = 0x02;
     return EFI_SUCCESS;
   }
   return EFI_NOT_FOUND;
+}
+
+static EFI_STATUS EFIAPI
+MockSmcWrite (APPLE_T2_SMC_IO_PROTOCOL *This, UINT32 Key, UINT8 Size, CONST UINT8 *Value)
+{
+  (VOID)This;
+  gEnv.SmcWriteCalls++;
+  if (Key == APPLE_SMC_KEY_EFMU && Size == APPLE_SMC_MACBOOT_UUID_SIZE) {
+    memcpy (gEnv.SmcWrittenEfmu, Value, Size);
+    return EFI_SUCCESS;
+  }
+  if (Key == APPLE_SMC_KEY_EFRO && Size == APPLE_SMC_MACBOOT_UUID_SIZE) {
+    memcpy (gEnv.SmcWrittenEfro, Value, Size);
+    return EFI_SUCCESS;
+  }
+  if (Key == APPLE_SMC_KEY_EFMV && Size == APPLE_SMC_BRIDGE_VERSION_SIZE) {
+    memcpy (gEnv.SmcWrittenEfmv, Value, Size);
+    return EFI_SUCCESS;
+  }
+  if (Key == APPLE_SMC_KEY_EFMS && Size == 1) {
+    gEnv.SmcEfms = Value[0];
+    return EFI_SUCCESS;
+  }
+  if (Key == APPLE_SMC_KEY_EFBS && Size == 1) {
+    UINT8 Prev = gEnv.SmcEfbs;
+    gEnv.SmcEfbs = Value[0];
+    if (gEnv.SmcWrittenEfbsCount < 8) {
+      gEnv.SmcWrittenEfbsLog[gEnv.SmcWrittenEfbsCount++] = Value[0];
+    }
+    if (Value[0] == APPLE_SMC_EFBS_MACBOOT_COMMIT) {
+      assert (Prev != APPLE_SMC_EFBS_MACBOOT_COMMIT);
+      assert (gEnv.SmcEfms == APPLE_SMC_EFMS_NOT_READY);
+      TraceOp ("smc:macboot_commit");
+      gEnv.SmcCommitPollLeft = gEnv.SmcCommitPollDelay;
+      gEnv.SmcEfms           = gEnv.SmcCommitReplyEfms;
+      if (gEnv.SmcCommitReplyEfms == APPLE_SMC_EFMS_OK) {
+        gEnv.SmcBbif = gEnv.SmcCommitBbifAfter;
+      }
+    }
+    return EFI_SUCCESS;
+  }
+  return EFI_UNSUPPORTED;
 }
 
 static EFI_STATUS EFIAPI
@@ -615,6 +685,7 @@ MockSepSendMessage (APPLE_T2_SEP_PROTOCOL *This, CONST UINT64 *Message, UINT32 T
 {
   (VOID)This;
   assert (Message != NULL && (TimeoutMs == T2_SEP_DIAG_PING_TIMEOUT_MS || TimeoutMs == T2_SEP_DIAG_EP7_TIMEOUT_MS));
+  TraceOp ("sep:send");
   gEnv.SepSendCalls++;
   gEnv.SepLastSentMsg   = *Message;
   gEnv.SepLastTimeoutMs = TimeoutMs;
@@ -652,7 +723,7 @@ static EFI_STATUS EFIAPI MockSbGetWinFail (APPLE_T2_SECURE_BOOT_PROTOCOL *This, 
 static APPLE_T2_SYSTEM_INFO_PROTOCOL  gMockSysInfo  = { 1, MockIsGibraltar };
 static APPLE_T2_OS_INFO_PROTOCOL      gMockOsInfo   = { 2, NULL, NULL };
 static APPLE_T2_GEBK_PROTOCOL         gMockGebk     = { 1, NULL, MockGebkGetKey, NULL };
-static APPLE_T2_SMC_IO_PROTOCOL       gMockSmcIo    = { 1, MockSmcRead, NULL };
+static APPLE_T2_SMC_IO_PROTOCOL       gMockSmcIo    = { 1, MockSmcRead, MockSmcWrite };
 static APPLE_T2_RTC_RAM_PROTOCOL      gMockRtcRam   = { NULL, MockRtcRead, NULL };
 static APPLE_T2_DEBUG_LOG_PROTOCOL    gMockDebugLog = { 0x10000, MockDebugLogPrint, MockDebugLogExtract, NULL, NULL };
 static APPLE_T2_SEP_PROTOCOL          gMockSepProto = {
@@ -733,6 +804,23 @@ MockFileWrite (EFI_FILE_PROTOCOL *This, UINTN *BufferSize, VOID *Buffer)
   gEnv.SavedReport[gEnv.SavedReportSize] = '\0';
   *BufferSize = N;
   return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI
+MockRootGetInfo (EFI_FILE_PROTOCOL *This, EFI_GUID *InfoType, UINTN *BufferSize, VOID *Buffer)
+{
+  (VOID)This;
+  if (gActiveExtraIdx == 0 && gEnv.HasApfsSystemVol && CompareGuid (InfoType, &kApfsVolInfoGuid)) {
+    UINTN Needed = APPLE_T2_APFS_VOLUME_INFO_V2_SIZE;
+    if (*BufferSize < Needed || Buffer == NULL) {
+      *BufferSize = Needed;
+      return EFI_BUFFER_TOO_SMALL;
+    }
+    memcpy (Buffer, &gEnv.ApfsSystemVol, Needed);
+    *BufferSize = Needed;
+    return EFI_SUCCESS;
+  }
+  return EFI_UNSUPPORTED;
 }
 
 static EFI_STATUS EFIAPI
@@ -1216,9 +1304,13 @@ ResetEnv (const CHAR16 *LoadOptions)
   gEnv.GebkNonZero    = TRUE;
   gEnv.HasSmcIo       = TRUE;
   gEnv.SmcHbkpNonZero = TRUE;
-  gEnv.SmcMssd        = -60;
-  gEnv.SmcMssp        = 0x03;
-  gEnv.SmcEfbs        = 0x01;
+  gEnv.SmcMssd            = -60;
+  gEnv.SmcMssp            = 0x03;
+  gEnv.SmcEfbs            = 0x01;
+  gEnv.SmcEfms            = 0x00;
+  gEnv.SmcBbif            = 0x4A;
+  gEnv.SmcCommitReplyEfms = APPLE_SMC_EFMS_OK;
+  gEnv.SmcCommitBbifAfter = 0x0E;
   gEnv.HasRtcRam      = TRUE;
   gEnv.RtcWlf[0]      = 0x01;
   gEnv.RtcWlf[1]      = 0x40;
@@ -1254,6 +1346,7 @@ ResetEnv (const CHAR16 *LoadOptions)
 
   gMockRootDir.Open        = MockRootOpen;
   gMockRootDir.Close       = MockFileClose;
+  gMockRootDir.GetInfo     = MockRootGetInfo;
   gMockEfiDir.Open         = MockEfiDirOpen;
   gMockEfiDir.Close        = MockFileClose;
   gMockExistingFile.Delete = MockFileDelete;
@@ -1316,9 +1409,9 @@ test_parse_load_options (void)
   T2SepDiagParseLoadOptions (Opts3, sizeof (Opts3), &Cfg);
   assert (Cfg.NoPause && Cfg.ActionMask == 0);
 
-  const CHAR16 Opts4[] = L"--ping-sep --probe-ep7 --no-pause";
+  const CHAR16 Opts4[] = L"--ping-sep --probe-ep7 --commit-macboot --no-pause";
   T2SepDiagParseLoadOptions (Opts4, sizeof (Opts4), &Cfg);
-  assert (Cfg.ActionMask == (T2_SEP_ACTION_PING | T2_SEP_ACTION_PROBE_EP7) && Cfg.NoPause && !Cfg.DryRun);
+  assert (Cfg.ActionMask == (T2_SEP_ACTION_PING | T2_SEP_ACTION_PROBE_EP7 | T2_SEP_ACTION_COMMIT_MACBOOT) && Cfg.NoPause && !Cfg.DryRun);
 
   printf ("PASS: test_parse_load_options\n");
 }
@@ -1445,6 +1538,7 @@ test_readonly_snapshot_and_esp_file (void)
   assert (St == EFI_SUCCESS);
 
   // Zero mutations and FIFO must NOT be popped in read-only mode
+  assert (gEnv.SmcWriteCalls == 0);
   assert (Sepm->PciWriteCalls == 0);
   assert (Sepm->Bar4WriteCalls == 0);
   assert (Sepm->Bar4MsgReadCalls == 0);
@@ -1457,6 +1551,9 @@ test_readonly_snapshot_and_esp_file (void)
   assert (strstr (gEnv.SavedReport, "Mode: READ-ONLY") != NULL);
   assert (strstr (gEnv.SavedReport, "EB.WL.WLF (0xB0..0xB3): 01 40 1E 00") != NULL);
   assert (strstr (gEnv.SavedReport, "signed=-60") != NULL);
+  assert (strstr (gEnv.SavedReport, "SMC  EFMS (EfiMacBootStatus): 00") != NULL);
+  assert (strstr (gEnv.SavedReport, "SMC  BBIF (BridgeBootInfoFlags): 4A") != NULL);
+  assert (strstr (gEnv.ConsoleBuf, "BBIF=0x4A") != NULL);
   assert (strstr (gEnv.SavedReport, "nonzero (redacted)") != NULL);
   assert (strstr (gEnv.SavedReport, "AB AB") == NULL);
   assert (strstr (gEnv.SavedReport, "CD CD") == NULL);
@@ -1920,6 +2017,89 @@ test_probe_ep7_protocol_paths (void)
   printf ("PASS: test_probe_ep7_protocol_paths\n");
 }
 
+static void
+test_experimental_commit_macboot_and_probe_ep7 (void)
+{
+  const UINT8 ExpectedFloor[32] = APPLE_T2_BRIDGE_VERSION_FLOOR_INIT;
+
+  // Case A: --commit-macboot --probe-ep7 discovers APFS v2 System volume, runs commit BEFORE EP 7 probe,
+  // verifies big-endian EFMU/EFRO, 15.16.0.0 floor EFMV, EFMS polling, BBIF 0x4A->0x0E, and EFBS restore.
+  ResetEnv (L"--commit-macboot --probe-ep7 --no-pause");
+  gEnv.SmcEfbs             = APPLE_SMC_EFBS_BOOTER_OTHER;
+  gEnv.SmcBbif             = 0x4AU;
+  gEnv.SmcCommitPollDelay  = 2;
+  gEnv.SmcCommitReplyEfms  = APPLE_SMC_EFMS_OK;
+  gEnv.SmcCommitBbifAfter  = 0x0EU;
+  gEnv.ExtraEspCount       = 1;
+  gEnv.HasApfsSystemVol    = TRUE;
+  gEnv.ApfsSystemVol.Revision = APPLE_T2_APFS_VOLUME_INFO_REV_V2;
+  gEnv.ApfsSystemVol.Role     = APPLE_T2_APFS_VOLUME_ROLE_SYSTEM;
+  gEnv.ApfsSystemVol.Uuid     = (EFI_GUID){ 0xA1B2C3D4, 0xE5F6, 0x0718, { 0x29, 0x3A, 0x4B, 0x5C, 0x6D, 0x7E, 0x8F, 0x90 } };
+  gEnv.ApfsSystemVol.VolumeGroupUuid = (EFI_GUID){ 0x12345678, 0x9ABC, 0xDEF0, { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 } };
+  gEnv.HasSepProto         = TRUE;
+  gEnv.SepOolSendStatus    = EFI_SUCCESS;
+  gEnv.SepOolRecvStatus    = EFI_SUCCESS;
+  gEnv.SepSendStatus       = EFI_SUCCESS;
+  gEnv.SepRecvStatus       = EFI_SUCCESS;
+  gEnv.SepReplyMsg         = 0x005C00000001CD07ULL;
+
+  MOCK_PCI_DEV *Sepm = AddMockPciDev (0x02, 0x00, 0x02, APPLE_PCI_VENDOR_ID, APPLE_T2_PCI_DEVICE_SEPM);
+  gEnv.SepProtoPciIoOverride = &Sepm->Proto;
+
+  EFI_STATUS St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_SUCCESS);
+
+  const UINT8 ExpectedEfmuBe[16] = {
+    0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18,
+    0x29, 0x3A, 0x4B, 0x5C, 0x6D, 0x7E, 0x8F, 0x90
+  };
+  const UINT8 ExpectedEfroBe[16] = {
+    0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0,
+    0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88
+  };
+  assert (memcmp (gEnv.SmcWrittenEfmu, ExpectedEfmuBe, 16) == 0);
+  assert (memcmp (gEnv.SmcWrittenEfro, ExpectedEfroBe, 16) == 0);
+  assert (memcmp (gEnv.SmcWrittenEfmv, ExpectedFloor, 32) == 0);
+  assert (gEnv.SmcWrittenEfbsCount == 2);
+  assert (gEnv.SmcWrittenEfbsLog[0] == APPLE_SMC_EFBS_MACBOOT_COMMIT);
+  assert (gEnv.SmcWrittenEfbsLog[1] == APPLE_SMC_EFBS_BOOTER_OTHER);
+  assert (gEnv.TotalStallUs == 2000ULL);
+  assert (gEnv.MmioTraceCount == 2);
+  assert (strcmp (gEnv.MmioTrace[0], "smc:macboot_commit") == 0);
+  assert (strcmp (gEnv.MmioTrace[1], "sep:send") == 0);
+  assert (strstr (gEnv.SavedReport, "Mode: EXPERIMENTAL --commit-macboot --probe-ep7") != NULL);
+  assert (strstr (gEnv.SavedReport, "[--commit-macboot] target=apfs-system EFMV=15.16.0.0-floor") != NULL);
+  assert (strstr (gEnv.SavedReport, "[--commit-macboot] Poll EFMS: status=0x0000000000000000 val=0x01 (BootPolicyOk) elapsed=2ms") != NULL);
+  assert (strstr (gEnv.ConsoleBuf, "Action --commit-macboot: efms=0x01(BootPolicyOk) bbif=0x4A->0x0E (2ms)") != NULL);
+  assert (gEnv.PoolAllocCount == gEnv.PoolFreeCount);
+
+  // Case B: --commit-macboot with no SEPM PCI device, no mounted APFS volume, and EFBS already 0x11
+  ResetEnv (L"--commit-macboot --no-file --no-pause");
+  gEnv.SmcEfbs            = APPLE_SMC_EFBS_MACBOOT_COMMIT;
+  gEnv.SmcCommitReplyEfms = APPLE_SMC_EFMS_REBOOT;
+
+  St = T2SepDiagEntryPoint ((EFI_HANDLE)0x1, &gMockST);
+  assert (St == EFI_SUCCESS);
+  const UINT8 LocalRecoveryEfmuBe[16] = {
+    0xAF, 0x67, 0x70, 0x42, 0x93, 0x46, 0x11, 0xE7,
+    0x9F, 0x13, 0x72, 0x00, 0x00, 0x2B, 0xCC, 0x50
+  };
+  const UINT8 SentinelEfroBe[16] = {
+    0x90, 0x0C, 0x76, 0x93, 0x8C, 0x14, 0x58, 0xBA,
+    0xB4, 0x4E, 0x97, 0x45, 0x15, 0xD2, 0x7C, 0x78
+  };
+  assert (memcmp (gEnv.SmcWrittenEfmu, LocalRecoveryEfmuBe, 16) == 0);
+  assert (memcmp (gEnv.SmcWrittenEfro, SentinelEfroBe, 16) == 0);
+  assert (gEnv.SmcWrittenEfbsCount == 3);
+  assert (gEnv.SmcWrittenEfbsLog[0] == APPLE_SMC_EFBS_BOOTER_OTHER);
+  assert (gEnv.SmcWrittenEfbsLog[1] == APPLE_SMC_EFBS_MACBOOT_COMMIT);
+  assert (gEnv.SmcWrittenEfbsLog[2] == APPLE_SMC_EFBS_BOOTER_OTHER);
+  assert (strstr (gEnv.ConsoleBuf, "Action --commit-macboot: efms=0x03(BootPolicyReboot) bbif=0x4A->0x4A (0ms)") != NULL);
+  assert (gEnv.PoolAllocCount == gEnv.PoolFreeCount);
+
+  printf ("PASS: test_experimental_commit_macboot_and_probe_ep7\n");
+}
+
 int
 main (void)
 {
@@ -1937,6 +2117,7 @@ main (void)
   test_sepm_bar4_packed_index_and_mem_read_error ();
   test_full_preboot_dump_and_ping_sep ();
   test_probe_ep7_protocol_paths ();
+  test_experimental_commit_macboot_and_probe_ep7 ();
   printf ("All T2SepDiag host unit tests passed.\n");
   return 0;
 }

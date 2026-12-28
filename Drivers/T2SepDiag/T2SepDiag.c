@@ -16,6 +16,8 @@ STATIC EFI_GUID  mAppleDeviceCtrlProtocolGuid  = APPLE_T2_DEVICE_CONTROL_PROTOCO
 STATIC EFI_GUID  mAppleRestartDataProtocolGuid = APPLE_T2_RESTART_DATA_PROTOCOL_GUID;
 STATIC EFI_GUID  mAppleApfsUnlockProtocolGuid  = APPLE_T2_APFS_UNLOCK_PROTOCOL_GUID;
 STATIC EFI_GUID  mAppleBootPolicyProtocolGuid  = APPLE_T2_BOOT_POLICY_PROTOCOL_GUID;
+STATIC EFI_GUID  mAppleApfsVolumeInfoGuid      = APPLE_T2_APFS_VOLUME_INFO_GUID;
+STATIC CONST EFI_GUID  mAppleLocalRecoveryUuid = APPLE_T2_LOCAL_RECOVERY_UUID;
 STATIC EFI_GUID  mEfiSecurityArchProtocolGuid  = T2_EFI_SECURITY_ARCH_PROTOCOL_GUID;
 STATIC EFI_GUID  mEfiSecurity2ArchProtocolGuid = T2_EFI_SECURITY2_ARCH_PROTOCOL_GUID;
 
@@ -211,6 +213,8 @@ T2SepDiagParseLoadOptions (
       Config->ActionMask |= T2_SEP_ACTION_PING;
     } else if (T2TokenEqualsAscii (&Options[Start], Len, "--probe-ep7")) {
       Config->ActionMask |= T2_SEP_ACTION_PROBE_EP7;
+    } else if (T2TokenEqualsAscii (&Options[Start], Len, "--commit-macboot")) {
+      Config->ActionMask |= T2_SEP_ACTION_COMMIT_MACBOOT;
     } else if (T2TokenEqualsAscii (&Options[Start], Len, "--dry-run")) {
       Config->DryRun = TRUE;
     } else if (T2TokenEqualsAscii (&Options[Start], Len, "--no-file")) {
@@ -684,12 +688,14 @@ T2DumpRtcAndSmc (
     BOOLEAN      SignedInt8;
     CONST CHAR8  *Desc;
   } kSmcKeys[] = {
-    { APPLE_SMC_KEY_MSSD, 1, TRUE,  "PrevShutdownCause" },
-    { APPLE_SMC_KEY_MSSP, 1, FALSE, "SleepWakeProgress" },
-    { APPLE_SMC_KEY_MSDW, 1, FALSE, "ShutdownImminent"  },
-    { APPLE_SMC_KEY_EFBS, 1, FALSE, "EfiBootStatus"     },
-    { APPLE_SMC_KEY_LSSB, 2, FALSE, "SystemBootState"   },
-    { APPLE_SMC_KEY_OSWD, 2, FALSE, "OsWatchdog"        }
+    { APPLE_SMC_KEY_MSSD, 1, TRUE,  "PrevShutdownCause"   },
+    { APPLE_SMC_KEY_MSSP, 1, FALSE, "SleepWakeProgress"   },
+    { APPLE_SMC_KEY_MSDW, 1, FALSE, "ShutdownImminent"    },
+    { APPLE_SMC_KEY_EFBS, 1, FALSE, "EfiBootStatus"       },
+    { APPLE_SMC_KEY_EFMS, 1, FALSE, "EfiMacBootStatus"    },
+    { APPLE_SMC_KEY_BBIF, 1, FALSE, "BridgeBootInfoFlags" },
+    { APPLE_SMC_KEY_LSSB, 2, FALSE, "SystemBootState"     },
+    { APPLE_SMC_KEY_OSWD, 2, FALSE, "OsWatchdog"          }
   };
 
   EFI_STATUS                 Status;
@@ -838,7 +844,9 @@ T2DumpRtcAndSmc (
 
     if (!EFI_ERROR (Status) && (kSmcKeys[Idx].Key == APPLE_SMC_KEY_MSSD
                                 || kSmcKeys[Idx].Key == APPLE_SMC_KEY_MSSP
-                                || kSmcKeys[Idx].Key == APPLE_SMC_KEY_EFBS))
+                                || kSmcKeys[Idx].Key == APPLE_SMC_KEY_EFBS
+                                || kSmcKeys[Idx].Key == APPLE_SMC_KEY_EFMS
+                                || kSmcKeys[Idx].Key == APPLE_SMC_KEY_BBIF))
     {
       T2BufAppendChar (Summary, ' ');
       T2BufAppend4CC (Summary, kSmcKeys[Idx].Key);
@@ -1660,6 +1668,378 @@ Cleanup:
 
 STATIC
 VOID
+T2GuidToBigEndianBytes (
+  IN  CONST EFI_GUID  *Guid,
+  OUT UINT8           Out[APPLE_SMC_MACBOOT_UUID_SIZE]
+  )
+{
+  Out[0] = (UINT8)((Guid->Data1 >> 24) & 0xFFU);
+  Out[1] = (UINT8)((Guid->Data1 >> 16) & 0xFFU);
+  Out[2] = (UINT8)((Guid->Data1 >> 8) & 0xFFU);
+  Out[3] = (UINT8)(Guid->Data1 & 0xFFU);
+  Out[4] = (UINT8)((Guid->Data2 >> 8) & 0xFFU);
+  Out[5] = (UINT8)(Guid->Data2 & 0xFFU);
+  Out[6] = (UINT8)((Guid->Data3 >> 8) & 0xFFU);
+  Out[7] = (UINT8)(Guid->Data3 & 0xFFU);
+  CopyMem (&Out[8], Guid->Data4, 8U);
+}
+
+STATIC
+CONST CHAR8 *
+T2EfmsLabel (
+  IN UINT8  Efms
+  )
+{
+  switch (Efms) {
+    case APPLE_SMC_EFMS_NOT_READY:
+      return "NotReady/Timeout";
+    case APPLE_SMC_EFMS_OK:
+      return "BootPolicyOk";
+    case APPLE_SMC_EFMS_UPDATE:
+      return "BootPolicyUpdate";
+    case APPLE_SMC_EFMS_REBOOT:
+      return "BootPolicyReboot";
+    case APPLE_SMC_EFMS_UNKNOWN:
+      return "BootPolicyUnknown";
+    default:
+      return "Other";
+  }
+}
+
+STATIC
+BOOLEAN
+T2ReadApfsVolumeInfo (
+  IN  EFI_FILE_PROTOCOL          *Root,
+  OUT APPLE_T2_APFS_VOLUME_INFO  *OutInfo,
+  OUT BOOLEAN                    *OutHasV2
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       Size;
+  VOID        *Buf;
+
+  ZeroMem (OutInfo, sizeof (*OutInfo));
+  *OutHasV2 = FALSE;
+
+  if (Root == NULL || Root->GetInfo == NULL || gBS->AllocatePool == NULL || gBS->FreePool == NULL) {
+    return FALSE;
+  }
+
+  Size   = 0;
+  Status = Root->GetInfo (Root, &mAppleApfsVolumeInfoGuid, &Size, NULL);
+  if (Status != EFI_BUFFER_TOO_SMALL || Size < APPLE_T2_APFS_VOLUME_INFO_MIN_SIZE || Size > 4096U) {
+    return FALSE;
+  }
+
+  Buf    = NULL;
+  Status = gBS->AllocatePool (EfiBootServicesData, Size, &Buf);
+  if (EFI_ERROR (Status) || Buf == NULL) {
+    return FALSE;
+  }
+
+  Status = Root->GetInfo (Root, &mAppleApfsVolumeInfoGuid, &Size, Buf);
+  if (EFI_ERROR (Status) || Size < APPLE_T2_APFS_VOLUME_INFO_MIN_SIZE) {
+    gBS->FreePool (Buf);
+    return FALSE;
+  }
+
+  CopyMem (OutInfo, Buf, (Size >= sizeof (*OutInfo)) ? sizeof (*OutInfo) : APPLE_T2_APFS_VOLUME_INFO_MIN_SIZE);
+  if (OutInfo->Revision >= APPLE_T2_APFS_VOLUME_INFO_REV_V2 && Size >= APPLE_T2_APFS_VOLUME_INFO_V2_SIZE) {
+    *OutHasV2 = TRUE;
+  }
+
+  gBS->FreePool (Buf);
+  return TRUE;
+}
+
+STATIC
+VOID
+T2DiscoverMacBootTargetGuids (
+  OUT EFI_GUID     *OutEfmu,
+  OUT EFI_GUID     *OutEfro,
+  OUT CONST CHAR8  **OutSource
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       HandleCount;
+  EFI_HANDLE  *Handles;
+  UINTN       Idx;
+
+  // Fall back to Apple's Local Recovery UUID (never all-zeros or Preboot) so
+  // multiboot wakes SEP without creating a junk T2 userdata partition slot.
+  *OutEfmu   = mAppleLocalRecoveryUuid;
+  *OutEfro   = mAppleApfsVolumeInfoGuid;
+  *OutSource = "local-recovery";
+
+  if (gBS->LocateHandleBuffer == NULL || gBS->HandleProtocol == NULL || gBS->FreePool == NULL) {
+    return;
+  }
+
+  HandleCount = 0;
+  Handles     = NULL;
+  Status      = gBS->LocateHandleBuffer (
+                       ByProtocol,
+                       &gEfiSimpleFileSystemProtocolGuid,
+                       NULL,
+                       &HandleCount,
+                       &Handles
+                       );
+  if (EFI_ERROR (Status) || Handles == NULL) {
+    if (Handles != NULL) {
+      gBS->FreePool (Handles);
+    }
+    return;
+  }
+
+  for (Idx = 0; Idx < HandleCount; ++Idx) {
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
+    EFI_FILE_PROTOCOL                *Root;
+    APPLE_T2_APFS_VOLUME_INFO        VolInfo;
+    BOOLEAN                          HasV2;
+
+    Fs     = NULL;
+    Status = gBS->HandleProtocol (Handles[Idx], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
+    if (EFI_ERROR (Status) || Fs == NULL || Fs->OpenVolume == NULL) {
+      continue;
+    }
+
+    Root   = NULL;
+    Status = Fs->OpenVolume (Fs, &Root);
+    if (EFI_ERROR (Status) || Root == NULL) {
+      continue;
+    }
+
+    if (T2ReadApfsVolumeInfo (Root, &VolInfo, &HasV2)
+        && HasV2
+        && VolInfo.Role == APPLE_T2_APFS_VOLUME_ROLE_SYSTEM)
+    {
+      *OutEfmu   = VolInfo.Uuid;
+      *OutEfro   = VolInfo.VolumeGroupUuid;
+      *OutSource = "apfs-system";
+      if (Root->Close != NULL) {
+        Root->Close (Root);
+      }
+      gBS->FreePool (Handles);
+      return;
+    }
+
+    if (Root->Close != NULL) {
+      Root->Close (Root);
+    }
+  }
+
+  gBS->FreePool (Handles);
+}
+
+STATIC
+VOID
+T2RunCommitMacBootAction (
+  IN OUT T2_REPORT_BUF  *Report,
+  IN OUT T2_REPORT_BUF  *Summary
+  )
+{
+  STATIC CONST UINT8        kFloorBridgeVersion[APPLE_SMC_BRIDGE_VERSION_SIZE] = APPLE_T2_BRIDGE_VERSION_FLOOR_INIT;
+  EFI_STATUS                Status;
+  APPLE_T2_SMC_IO_PROTOCOL  *SmcIo;
+  EFI_GUID                  EfmuGuid;
+  EFI_GUID                  EfroGuid;
+  CONST CHAR8               *Source;
+  UINT8                     EfmuBe[APPLE_SMC_MACBOOT_UUID_SIZE];
+  UINT8                     EfroBe[APPLE_SMC_MACBOOT_UUID_SIZE];
+  UINT8                     BbifBefore;
+  UINT8                     BbifAfter;
+  UINT8                     EfbsBefore;
+  UINT8                     EfbsAfter;
+  UINT8                     EfmsVal;
+  UINT8                     ByteVal;
+  UINT8                     RestoreEfbs;
+  BOOLEAN                   HasBbifBefore;
+  BOOLEAN                   HasBbifAfter;
+  BOOLEAN                   HasEfbsBefore;
+  BOOLEAN                   HasEfbsAfter;
+  UINTN                     ElapsedMs;
+  EFI_STATUS                PollStatus;
+
+  SmcIo  = NULL;
+  Status = gBS->LocateProtocol (&mAppleSmcIoProtocolGuid, NULL, (VOID **)&SmcIo);
+  if (EFI_ERROR (Status)
+      || SmcIo == NULL
+      || SmcIo->SmcReadValue == NULL
+      || SmcIo->SmcWriteValue == NULL)
+  {
+    T2BufAppendAscii (Report, "  [--commit-macboot] Skipped: AppleSmcIo protocol unavailable or incomplete\n");
+    T2BufAppendAscii (Summary, "Action --commit-macboot: skipped (AppleSmcIo unavailable)\n");
+    return;
+  }
+
+  BbifBefore    = 0;
+  BbifAfter     = 0;
+  EfbsBefore    = 0;
+  EfbsAfter     = 0;
+  HasBbifBefore = !EFI_ERROR (SmcIo->SmcReadValue (SmcIo, APPLE_SMC_KEY_BBIF, 1U, &BbifBefore));
+  HasEfbsBefore = !EFI_ERROR (SmcIo->SmcReadValue (SmcIo, APPLE_SMC_KEY_EFBS, 1U, &EfbsBefore));
+
+  T2DiscoverMacBootTargetGuids (&EfmuGuid, &EfroGuid, &Source);
+  T2GuidToBigEndianBytes (&EfmuGuid, EfmuBe);
+  T2GuidToBigEndianBytes (&EfroGuid, EfroBe);
+
+  T2BufAppendAscii (Report, "  [--commit-macboot] target=");
+  T2BufAppendAscii (Report, Source);
+  T2BufAppendAscii (Report, " EFMV=15.16.0.0-floor EFMU=");
+  T2BufAppendGuid (Report, &EfmuGuid);
+  T2BufAppendAscii (Report, " EFRO=");
+  T2BufAppendGuid (Report, &EfroGuid);
+  T2BufAppendChar (Report, '\n');
+
+  T2BufAppendAscii (Report, "  [--commit-macboot] BEFORE: BBIF=");
+  if (HasBbifBefore) {
+    T2BufAppendAscii (Report, "0x");
+    T2BufAppendHex (Report, BbifBefore, 2);
+  } else {
+    T2BufAppendAscii (Report, "err");
+  }
+  T2BufAppendAscii (Report, " EFBS=");
+  if (HasEfbsBefore) {
+    T2BufAppendAscii (Report, "0x");
+    T2BufAppendHex (Report, EfbsBefore, 2);
+  } else {
+    T2BufAppendAscii (Report, "err");
+  }
+  T2BufAppendChar (Report, '\n');
+
+  Status = SmcIo->SmcWriteValue (SmcIo, APPLE_SMC_KEY_EFMU, APPLE_SMC_MACBOOT_UUID_SIZE, EfmuBe);
+  if (EFI_ERROR (Status)) {
+    T2BufAppendAscii (Report, "  [--commit-macboot] Write EFMU failed: status=0x");
+    T2BufAppendHex (Report, (UINT64)Status, 16);
+    T2BufAppendChar (Report, '\n');
+    T2BufAppendAscii (Summary, "Action --commit-macboot: write EFMU err=0x");
+    T2BufAppendHex (Summary, (UINT64)Status, 16);
+    T2BufAppendChar (Summary, '\n');
+    return;
+  }
+
+  // Matches J137 BdsDxe 0x1d241: EFRO write is non-fatal if SMC rejects it.
+  (VOID)SmcIo->SmcWriteValue (SmcIo, APPLE_SMC_KEY_EFRO, APPLE_SMC_MACBOOT_UUID_SIZE, EfroBe);
+
+  Status = SmcIo->SmcWriteValue (SmcIo, APPLE_SMC_KEY_EFMV, APPLE_SMC_BRIDGE_VERSION_SIZE, kFloorBridgeVersion);
+  if (EFI_ERROR (Status)) {
+    T2BufAppendAscii (Report, "  [--commit-macboot] Write EFMV failed: status=0x");
+    T2BufAppendHex (Report, (UINT64)Status, 16);
+    T2BufAppendChar (Report, '\n');
+    T2BufAppendAscii (Summary, "Action --commit-macboot: write EFMV err=0x");
+    T2BufAppendHex (Summary, (UINT64)Status, 16);
+    T2BufAppendChar (Summary, '\n');
+    return;
+  }
+
+  // Guarantee a state transition on EFBS so bridgeOS multiboot receives the SMC notification.
+  if (HasEfbsBefore && EfbsBefore == APPLE_SMC_EFBS_MACBOOT_COMMIT) {
+    ByteVal = APPLE_SMC_EFBS_BOOTER_OTHER;
+    (VOID)SmcIo->SmcWriteValue (SmcIo, APPLE_SMC_KEY_EFBS, 1U, &ByteVal);
+  }
+
+  // multiboot ignores EFBS=0x11 unless EFMS is cleared to 0 beforehand.
+  ByteVal = APPLE_SMC_EFMS_NOT_READY;
+  Status  = SmcIo->SmcWriteValue (SmcIo, APPLE_SMC_KEY_EFMS, 1U, &ByteVal);
+  if (EFI_ERROR (Status)) {
+    T2BufAppendAscii (Report, "  [--commit-macboot] Write EFMS=0 failed: status=0x");
+    T2BufAppendHex (Report, (UINT64)Status, 16);
+    T2BufAppendChar (Report, '\n');
+    T2BufAppendAscii (Summary, "Action --commit-macboot: write EFMS err=0x");
+    T2BufAppendHex (Summary, (UINT64)Status, 16);
+    T2BufAppendChar (Summary, '\n');
+    return;
+  }
+
+  ByteVal = APPLE_SMC_EFBS_MACBOOT_COMMIT;
+  Status  = SmcIo->SmcWriteValue (SmcIo, APPLE_SMC_KEY_EFBS, 1U, &ByteVal);
+  if (EFI_ERROR (Status)) {
+    T2BufAppendAscii (Report, "  [--commit-macboot] Write EFBS=0x11 failed: status=0x");
+    T2BufAppendHex (Report, (UINT64)Status, 16);
+    T2BufAppendChar (Report, '\n');
+    T2BufAppendAscii (Summary, "Action --commit-macboot: write EFBS err=0x");
+    T2BufAppendHex (Summary, (UINT64)Status, 16);
+    T2BufAppendChar (Summary, '\n');
+    return;
+  }
+
+  EfmsVal    = APPLE_SMC_EFMS_NOT_READY;
+  PollStatus = EFI_TIMEOUT;
+  for (ElapsedMs = 0; ElapsedMs < APPLE_T2_MACBOOT_POLL_MAX_MS; ++ElapsedMs) {
+    PollStatus = SmcIo->SmcReadValue (SmcIo, APPLE_SMC_KEY_EFMS, 1U, &EfmsVal);
+    if (EFI_ERROR (PollStatus) || EfmsVal != APPLE_SMC_EFMS_NOT_READY) {
+      break;
+    }
+    if (gBS->Stall != NULL) {
+      gBS->Stall (APPLE_T2_MACBOOT_POLL_STALL_US);
+    }
+  }
+  if (!EFI_ERROR (PollStatus) && EfmsVal == APPLE_SMC_EFMS_NOT_READY) {
+    PollStatus = EFI_TIMEOUT;
+  }
+
+  RestoreEfbs  = (HasEfbsBefore && EfbsBefore != APPLE_SMC_EFBS_MACBOOT_COMMIT)
+                 ? EfbsBefore
+                 : APPLE_SMC_EFBS_BOOTER_OTHER;
+  Status       = SmcIo->SmcWriteValue (SmcIo, APPLE_SMC_KEY_EFBS, 1U, &RestoreEfbs);
+  HasBbifAfter = !EFI_ERROR (SmcIo->SmcReadValue (SmcIo, APPLE_SMC_KEY_BBIF, 1U, &BbifAfter));
+  HasEfbsAfter = !EFI_ERROR (SmcIo->SmcReadValue (SmcIo, APPLE_SMC_KEY_EFBS, 1U, &EfbsAfter));
+
+  T2BufAppendAscii (Report, "  [--commit-macboot] Poll EFMS: status=0x");
+  T2BufAppendHex (Report, (UINT64)PollStatus, 16);
+  T2BufAppendAscii (Report, " val=0x");
+  T2BufAppendHex (Report, EfmsVal, 2);
+  T2BufAppendAscii (Report, " (");
+  T2BufAppendAscii (Report, T2EfmsLabel (EfmsVal));
+  T2BufAppendAscii (Report, ") elapsed=");
+  T2BufAppendDec (Report, ElapsedMs);
+  T2BufAppendAscii (Report, "ms\n");
+
+  T2BufAppendAscii (Report, "  [--commit-macboot] AFTER:  BBIF=");
+  if (HasBbifAfter) {
+    T2BufAppendAscii (Report, "0x");
+    T2BufAppendHex (Report, BbifAfter, 2);
+  } else {
+    T2BufAppendAscii (Report, "err");
+  }
+  T2BufAppendAscii (Report, " EFBS=");
+  if (HasEfbsAfter) {
+    T2BufAppendAscii (Report, "0x");
+    T2BufAppendHex (Report, EfbsAfter, 2);
+  } else {
+    T2BufAppendAscii (Report, "err");
+  }
+  T2BufAppendAscii (Report, " (restore=0x");
+  T2BufAppendHex (Report, RestoreEfbs, 2);
+  T2BufAppendAscii (Report, " status=0x");
+  T2BufAppendHex (Report, (UINT64)Status, 16);
+  T2BufAppendAscii (Report, ")\n");
+
+  T2BufAppendAscii (Summary, "Action --commit-macboot: efms=0x");
+  T2BufAppendHex (Summary, EfmsVal, 2);
+  T2BufAppendAscii (Summary, "(");
+  T2BufAppendAscii (Summary, T2EfmsLabel (EfmsVal));
+  T2BufAppendAscii (Summary, ") bbif=");
+  if (HasBbifBefore) {
+    T2BufAppendAscii (Summary, "0x");
+    T2BufAppendHex (Summary, BbifBefore, 2);
+  } else {
+    T2BufAppendAscii (Summary, "err");
+  }
+  T2BufAppendAscii (Summary, "->");
+  if (HasBbifAfter) {
+    T2BufAppendAscii (Summary, "0x");
+    T2BufAppendHex (Summary, BbifAfter, 2);
+  } else {
+    T2BufAppendAscii (Summary, "err");
+  }
+  T2BufAppendAscii (Summary, " (");
+  T2BufAppendDec (Summary, ElapsedMs);
+  T2BufAppendAscii (Summary, "ms)\n");
+}
+
+STATIC
+VOID
 T2RunExperimentalSepActions (
   IN     EFI_PCI_IO_PROTOCOL       *PciIo,
   IN     CONST T2_PCI_INFO         *InitialInfo,
@@ -1681,6 +2061,10 @@ T2RunExperimentalSepActions (
   T2BufAppendAscii (Report, "  [EXPERIMENTAL SEP ACTIONS]\n");
   CurInfo = *InitialInfo;
   CurBar4 = *InitialBar4;
+
+  if ((ActionMask & T2_SEP_ACTION_COMMIT_MACBOOT) != 0) {
+    T2RunCommitMacBootAction (Report, Summary);
+  }
 
   if ((ActionMask & T2_SEP_ACTION_FLR) != 0) {
     T2RunFlrOnSepm (PciIo, &CurInfo, Report, Summary);
@@ -1851,6 +2235,10 @@ T2DumpApplePciAndSepm (
 
   if (gBS->LocateHandleBuffer == NULL || gBS->FreePool == NULL) {
     T2BufAppendAscii (Report, "LocateHandleBuffer unavailable\n");
+    if ((ActionMask & T2_SEP_ACTION_COMMIT_MACBOOT) != 0) {
+      T2BufAppendAscii (Report, "  [EXPERIMENTAL SEP ACTIONS]\n");
+      T2RunCommitMacBootAction (Report, Summary);
+    }
     return;
   }
 
@@ -1867,6 +2255,10 @@ T2DumpApplePciAndSepm (
     T2BufAppendAscii (Report, "No EFI_PCI_IO_PROTOCOL handles found: status=0x");
     T2BufAppendHex (Report, (UINT64)Status, 16);
     T2BufAppendChar (Report, '\n');
+    if ((ActionMask & T2_SEP_ACTION_COMMIT_MACBOOT) != 0) {
+      T2BufAppendAscii (Report, "  [EXPERIMENTAL SEP ACTIONS]\n");
+      T2RunCommitMacBootAction (Report, Summary);
+    }
     return;
   }
 
@@ -2020,6 +2412,11 @@ T2DumpApplePciAndSepm (
   } else if (!FoundSepm) {
     T2BufAppendAscii (Report, "WARNING: T2 SEPM (106B:1802) not enumerated on PCIe bus\n");
     T2BufAppendAscii (Summary, "PCI: WARNING 106B:1802 (SEPM) not found\n");
+  }
+
+  if (!FoundSepm && (ActionMask & T2_SEP_ACTION_COMMIT_MACBOOT) != 0) {
+    T2BufAppendAscii (Report, "  [EXPERIMENTAL SEP ACTIONS]\n");
+    T2RunCommitMacBootAction (Report, Summary);
   }
 }
 
@@ -3125,6 +3522,9 @@ T2SepDiagEntryPoint (
     T2BufAppendAscii (&Report, "READ-ONLY\n");
   } else {
     T2BufAppendAscii (&Report, "EXPERIMENTAL");
+    if ((Config.ActionMask & T2_SEP_ACTION_COMMIT_MACBOOT) != 0) {
+      T2BufAppendAscii (&Report, " --commit-macboot");
+    }
     if ((Config.ActionMask & T2_SEP_ACTION_FLR) != 0) {
       T2BufAppendAscii (&Report, " --flr-sep");
     }

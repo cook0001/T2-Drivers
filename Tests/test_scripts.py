@@ -119,6 +119,12 @@ class TestVerifyEfi(unittest.TestCase):
             self.assertEqual(info["subsystem"], 10)
             self.assertEqual(info["subsystem_name"], "EFI_APPLICATION")
 
+            bs_drv = Path(td) / "T2MacBoot.efi"
+            bs_drv.write_bytes(build_synthetic_pe(section_align=0x20, subsystem=11))
+            bs_info = verify_efi.parse_pe_info(bs_drv)
+            self.assertEqual(bs_info["subsystem"], 11)
+            self.assertEqual(bs_info["subsystem_name"], "EFI_BOOT_SERVICE_DRIVER")
+
             efi = Path(td) / "Arm64.efi"
             efi.write_bytes(build_synthetic_pe(machine=0xAA64))
             with self.assertRaisesRegex(ValueError, "AMD64"):
@@ -155,10 +161,11 @@ class TestCheckBridgePatcher(unittest.TestCase):
                 [
                     {"Path": "OpenRuntime.efi", "Enabled": False, "Arguments": ""},
                     {"Path": "T2ShutdownFix.efi", "Enabled": False, "Arguments": "--osinfo --wlf"},
+                    {"Path": "T2MacBoot.efi", "Enabled": False, "Arguments": "--floor-only"},
                 ],
-                py_snippet='DRIVER = "T2ShutdownFix.efi"\nTOOL = "T2SepDiag.efi"\n',
+                py_snippet='DRIVER = "T2ShutdownFix.efi"\nBOOT = "T2MacBoot.efi"\nTOOL = "T2SepDiag.efi"\n',
                 tools_plist=[
-                    {"Path": "T2SepDiag.efi", "Enabled": False, "Arguments": "--no-pause"},
+                    {"Path": "T2SepDiag.efi", "Enabled": False, "Arguments": "--commit-macboot --no-pause"},
                 ],
             )
             problems = check_bp.run_checks(REPO_ROOT, bp)

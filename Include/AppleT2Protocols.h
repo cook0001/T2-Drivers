@@ -17,8 +17,37 @@
 #define APPLE_SMC_KEY_MSSP              0x4D535350U  // Sleep/wake progress data (1 byte)
 #define APPLE_SMC_KEY_MSDW              0x4D534457U  // Shutdown imminent flag (1 byte)
 #define APPLE_SMC_KEY_EFBS              0x45464253U  // EFI boot status (1 byte)
+#define APPLE_SMC_KEY_EFMS              0x45464D53U  // EFI MacBoot status handshake (1 byte)
+#define APPLE_SMC_KEY_EFMU              0x45464D55U  // EFI MacBoot volume UUID (16 bytes, RFC 4122 BE)
+#define APPLE_SMC_KEY_EFRO              0x4546524FU  // EFI MacBoot root/group UUID (16 bytes, RFC 4122 BE)
+#define APPLE_SMC_KEY_EFMV              0x45464D56U  // EFI MacBoot BridgeVersion.bin payload (32 bytes)
+#define APPLE_SMC_KEY_BBIF              0x42424946U  // Bridge boot info flags (1 byte)
 #define APPLE_SMC_KEY_LSSB              0x4C535342U  // System boot/shutdown state (2 bytes)
 #define APPLE_SMC_KEY_OSWD              0x4F535744U  // OS watchdog timer (2 bytes)
+
+// T2 MacBoot SMC handshake constants (verified in J137 MacEFI BdsDxe and
+// bridgeOS 24P6010 multiboot plugin).
+#define APPLE_SMC_MACBOOT_UUID_SIZE       16U
+#define APPLE_SMC_BRIDGE_VERSION_SIZE     32U
+#define APPLE_SMC_EFBS_BOOTER_APPLE       0x0BU
+#define APPLE_SMC_EFBS_BOOTER_OTHER       0x0CU
+#define APPLE_SMC_EFBS_MACBOOT_QUERY      0x10U
+#define APPLE_SMC_EFBS_MACBOOT_COMMIT     0x11U
+#define APPLE_SMC_EFBS_REBOOT             0x15U
+#define APPLE_SMC_EFMS_NOT_READY          0x00U
+#define APPLE_SMC_EFMS_OK                 0x01U
+#define APPLE_SMC_EFMS_UPDATE             0x02U
+#define APPLE_SMC_EFMS_REBOOT             0x03U
+#define APPLE_SMC_EFMS_UNKNOWN            0x04U
+#define APPLE_T2_MACBOOT_POLL_STALL_US    1000U
+#define APPLE_T2_MACBOOT_POLL_MAX_MS      10000U
+
+// Minimum BridgeVersion.bin (15.16.0.0) accepted by bridgeOS multiboot.
+#define APPLE_T2_BRIDGE_VERSION_FLOOR_INIT \
+  { 0x01, 0x01, 0x00, 0x00, 0x0F, 0x00, 0x00, 0x00, \
+    0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, \
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, \
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }
 
 // Apple T2 PCIe IDs and SEPM (AppleSEPIntelIOP) BAR4 MMIO offsets
 // (verified in macOS 26.7.3 AppleSEPManager.kext).
@@ -322,6 +351,42 @@ struct APPLE_T2_SECURE_BOOT_PROTOCOL_ {
 
 #define APPLE_T2_BOOT_POLICY_PROTOCOL_GUID \
   { 0x62257758, 0x350C, 0x4D0A, { 0xB0, 0xBD, 0xF6, 0xBE, 0x2E, 0x1E, 0x27, 0x2C } }
+
+// Apple APFS FileSystem GetInfo GUIDs and layouts (verified in J137 MacEFI BdsDxe
+// 0x1c7af..0x1c9a0, 0x22c30, and 0x22c60).
+// 3533CF0D-685F-5EBF-8DC6-7393485BAFA2
+#define APPLE_T2_APFS_CONTAINER_INFO_GUID \
+  { 0x3533CF0D, 0x685F, 0x5EBF, { 0x8D, 0xC6, 0x73, 0x93, 0x48, 0x5B, 0xAF, 0xA2 } }
+
+// 900C7693-8C14-58BA-B44E-974515D27C78
+#define APPLE_T2_APFS_VOLUME_INFO_GUID \
+  { 0x900C7693, 0x8C14, 0x58BA, { 0xB4, 0x4E, 0x97, 0x45, 0x15, 0xD2, 0x7C, 0x78 } }
+
+// Apple Local Recovery UUID recognized by bridgeOS multiboot (24P6010 0x2d54
+// and J137 BdsDxe 0x1c9bf): starts versioned SEP apps without overwriting
+// persistent last_boot_volume_uuid or creating a bogus userdata slot.
+// AF677042-9346-11E7-9F13-7200002BCC50
+#define APPLE_T2_LOCAL_RECOVERY_UUID \
+  { 0xAF677042, 0x9346, 0x11E7, { 0x9F, 0x13, 0x72, 0x00, 0x00, 0x2B, 0xCC, 0x50 } }
+
+#define APPLE_T2_APFS_VOLUME_INFO_REV_V2    0x00020000U
+#define APPLE_T2_APFS_VOLUME_INFO_MIN_SIZE  20U
+#define APPLE_T2_APFS_VOLUME_INFO_V2_SIZE   40U
+#define APPLE_T2_APFS_VOLUME_ROLE_SYSTEM    0x00000001U
+#define APPLE_T2_APFS_VOLUME_ROLE_RECOVERY  0x00000004U
+#define APPLE_T2_APFS_VOLUME_ROLE_PREBOOT   0x00000010U
+
+typedef struct {
+  UINT32    Always1;
+  EFI_GUID  Uuid;
+} APPLE_T2_APFS_CONTAINER_INFO;
+
+typedef struct {
+  UINT32    Revision;
+  EFI_GUID  Uuid;
+  UINT32    Role;
+  EFI_GUID  VolumeGroupUuid;  // Valid when Revision >= APPLE_T2_APFS_VOLUME_INFO_REV_V2
+} APPLE_T2_APFS_VOLUME_INFO;
 
 #define T2_EFI_SECURITY_ARCH_PROTOCOL_GUID \
   { 0xA46423E3, 0x4617, 0x49F1, { 0xB9, 0xFF, 0xD1, 0xBF, 0xA9, 0x11, 0x58, 0x39 } }

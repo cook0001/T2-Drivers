@@ -32,6 +32,9 @@
 [LibraryClasses.common.DXE_RUNTIME_DRIVER]
   DebugLib|MdePkg/Library/BaseDebugLibNull/BaseDebugLibNull.inf
 
+[LibraryClasses.common.UEFI_DRIVER]
+  DebugLib|MdePkg/Library/BaseDebugLibNull/BaseDebugLibNull.inf
+
 [LibraryClasses.common.UEFI_APPLICATION]
   DebugLib|MdePkg/Library/BaseDebugLibNull/BaseDebugLibNull.inf
 
@@ -52,4 +55,5 @@
 
 [Components]
   T2DriversPkg/Drivers/T2ShutdownFix/T2ShutdownFix.inf
+  T2DriversPkg/Drivers/T2MacBoot/T2MacBoot.inf
   T2DriversPkg/Drivers/T2SepDiag/T2SepDiag.inf

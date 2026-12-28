@@ -19,11 +19,12 @@
 #endif
 
 // Opt-in experimental SEP probe/recovery actions (all OFF by default; default mode is read-only).
-#define T2_SEP_ACTION_DRAIN      (1U << 0)
-#define T2_SEP_ACTION_REARM      (1U << 1)
-#define T2_SEP_ACTION_FLR        (1U << 2)
-#define T2_SEP_ACTION_PING       (1U << 3)
-#define T2_SEP_ACTION_PROBE_EP7  (1U << 4)
+#define T2_SEP_ACTION_DRAIN           (1U << 0)
+#define T2_SEP_ACTION_REARM           (1U << 1)
+#define T2_SEP_ACTION_FLR             (1U << 2)
+#define T2_SEP_ACTION_PING            (1U << 3)
+#define T2_SEP_ACTION_PROBE_EP7       (1U << 4)
+#define T2_SEP_ACTION_COMMIT_MACBOOT  (1U << 5)
 
 #define T2_SEP_DIAG_REPORT_CAPACITY   (512U * 1024U)
 #define T2_SEP_DIAG_SUMMARY_CAPACITY  2048U
