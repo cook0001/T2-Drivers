@@ -7,6 +7,8 @@
 
 Standalone UEFI drivers for Apple T2 (`Gibraltar`) Intel Macs running OpenCore. Built against upstream `tianocore/edk2` (`MdePkg` only) so every driver drops into stock `OpenCorePkg` `EFI/OC/Drivers/` without maintaining an OpenCore fork.
 
+Overview and release downloads: [t2oclp.patchcraft.dev/t2-drivers.html](https://t2oclp.patchcraft.dev/t2-drivers.html)
+
 ## Drivers
 
 | Binary | Module Type | Purpose |
